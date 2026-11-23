@@ -319,12 +319,25 @@ def _content_empty(page) -> bool:
 
 def _goto(page, url: str, cfg: Config, ctl: Controller, log, state: dict,
           wait_imgs: bool = True) -> bool:
-    try:
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    except Exception as exc:
-        detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-        log(f"打开失败：{detail}")
-        return False
+    """打开一页。站点慢的时候单次 45 秒会超时，这里给两次机会。
+
+    实测同一篇 `goto` 会偶发 45 秒超时（站点 TTFB 抖动 + 后台还有图片在传），
+    紧接着重试一次基本都能打开，所以不值得让整篇任务失败。
+    """
+    resp = None
+    for attempt in (1, 2):
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            break
+        except Exception as exc:
+            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+            if attempt == 1 and not ctl.stopped:
+                log(f"打开超时，等 2 秒重试一次：{detail[:60]}")
+                if not ctl.sleep(2.0):
+                    return False
+                continue
+            log(f"打开失败：{detail}")
+            return False
     if resp is not None and resp.status >= 400:
         log(f"HTTP {resp.status}，没有更多页了，停止")
         return False

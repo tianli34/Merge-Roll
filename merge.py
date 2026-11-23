@@ -56,14 +56,32 @@ MERGED_CSS = (
 )
 
 
-def _merged_document(body: str, note: str) -> str:
-    """合并页是一份全新文档：不带站点的 CSS / JS，避免它们把内容重新清空或隐藏。"""
+def _page_label(url: str) -> str:
+    """合并页标题里带的文章标识（网址最后一段、去掉 .html）。
+
+    合并页标题必须一页一个样：Edge 里所有标签页的 visibilityState 都报 visible，
+    “重新滚动”只能靠窗口标题（= 活动标签页标题）认出正在看的是哪一页，
+    全叫“合并页”的话多个合并标签页就分不出来了。
+    """
+    seg = (url or "").rstrip("/").rsplit("/", 1)[-1]
+    seg = re.sub(r"\.(?:html?|shtml)$", "", seg, flags=re.IGNORECASE)
+    return seg[:40]
+
+
+def _merged_document(body: str, note: str, script: str = "", label: str = "") -> str:
+    """合并页是一份全新文档：不带站点的 CSS / JS，避免它们把内容重新清空或隐藏。
+
+    script 只放我们自己写的下载队列（见 WHOLE_QUEUE_JS），不引站点脚本。
+    label 写进 <title>，让每个合并页的标签页名字不同（见 _page_label）。
+    """
+    tail = f"<script>{script}</script>" if script else ""
+    title = "合并页" + (f" · {label}" if label else "")
     return (
         "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>合并页</title><style>" + MERGED_CSS + "</style></head><body>"
+        f"<title>{html_lib.escape(title)}</title><style>" + MERGED_CSS + "</style></head><body>"
         f"<div id=\"merged-auto\">{body}</div>"
-        f"<div id=\"merged-bar\">{html_lib.escape(note)}</div></body></html>"
+        f"<div id=\"merged-bar\">{html_lib.escape(note)}</div>{tail}</body></html>"
     )
 
 
@@ -213,18 +231,167 @@ def _collect_whole_image_urls(page):
     return best, best_src
 
 
-def _images_document(urls, note: str) -> str:
+# 整组图的下载队列：页面只做执行，节奏由 Python 侧驱动。
+#
+# 两个坑都踩过了：
+# 1. 81 张 <img> 同时带 src 挂上去，站点几秒内掐掉六成 HTTP/2 连接。
+#    → 始终只有 BATCH 张在传，完成一张补一张。
+# 2. **页面自己用 setTimeout 做超时**，在后台标签页会死：Chrome 对后台页
+#    5 分钟后进入 intensive throttling，定时器被拉到一分钟才跑一次，
+#    于是「挂上去的 11 张既不 load 也不 error」，队列整分钟不动。
+#    → 超时不交给页面定时器，改由 Python 每 0.4 秒调 tick() 检查
+#      `data-t` 时间戳，超时就标 bad 重挂。CDP 的 evaluate 不受节流影响。
+#
+# 所以页面里只有三个纯操作：pump（挂 n 张）、expire（标超时）、stats（统计）。
+# 没有 Promise、没有定时器，标签页在前台后台都一样跑。
+WHOLE_QUEUE_BATCH = 12          # 与 REPAIR_BATCH 同源：超过这个数站点就掐连接
+WHOLE_IMAGE_TIMEOUT = 45.0      # 单张在传上限；站点吊着连接时靠它兜底重挂
+WHOLE_QUEUE_ROUNDS = 3          # 每张最多挂几次（第 1 次原地址，之后 ?r= 破缓存）
+
+WHOLE_QUEUE_JS = """(function () {
+  var MAXTRY = __ROUNDS__;
+  var root = document.getElementById('merged-auto');
+  var bar = document.getElementById('merged-bar');
+  if (!root) return;
+  var imgs = Array.prototype.slice.call(root.querySelectorAll('img'));
+
+  function st(img) { return img.getAttribute('data-state') || 'idle'; }
+  function tries(img) { return Number(img.getAttribute('data-try') || 0); }
+
+  // load / error 只改状态，不做调度：图片自己下载时事件照常触发，
+  // 不受后台标签页节流影响（被节流的是定时器，不是网络和事件）。
+  for (var q = 0; q < imgs.length; q++) {
+    (function (img) {
+      img.addEventListener('load', function () {
+        img.setAttribute('data-state', img.naturalWidth > 1 ? 'ok' : 'bad');
+      });
+      img.addEventListener('error', function () { img.setAttribute('data-state', 'bad'); });
+    })(imgs[q]);
+  }
+
+  function stats() {
+    var ok = 0, wait = 0, retry = 0, dead = 0, idle = 0;
+    for (var k = 0; k < imgs.length; k++) {
+      var s = st(imgs[k]);
+      if (s === 'ok') ok++;
+      else if (s === 'loading') wait++;
+      else if (s === 'bad') { if (tries(imgs[k]) >= MAXTRY) dead++; else retry++; }
+      else idle++;
+    }
+    return {total: imgs.length, loaded: ok, pending: wait,
+            failed: retry, dead: dead, idle: idle};
+  }
+
+  function paint(s) {
+    if (!bar) return;
+    bar.textContent = '整组 ' + s.total + ' 张 · 已下 ' + s.loaded + '/' + s.total +
+      (s.pending ? ' · 在传 ' + s.pending : '') +
+      (s.idle ? ' · 排队 ' + s.idle : '') +
+      (s.failed ? ' · 待重试 ' + s.failed : '') +
+      (s.dead ? ' · 放弃 ' + s.dead : '');
+  }
+
+  function start(img, bust) {
+    var src = img.getAttribute('data-src');
+    if (!src) {
+      img.setAttribute('data-try', String(MAXTRY));
+      img.setAttribute('data-state', 'bad');
+      return false;
+    }
+    img.setAttribute('data-try', String(tries(img) + 1));
+    img.setAttribute('data-t', String(Date.now()));
+    img.setAttribute('data-state', 'loading');
+    // 重试一律从 data-src 原文拼，避免 ?r= 一层层嵌套
+    img.src = bust
+      ? src.split('#')[0] + (src.indexOf('?') >= 0 ? '&' : '?') + 'r=' +
+        Date.now() + Math.random().toString(36).slice(2, 7)
+      : src;
+    return true;
+  }
+
+  function pump(n) {
+    var started = 0;
+    // 先挂排队的（原地址，能命中缓存），再挂待重试的（破缓存）
+    for (var pass = 0; pass < 2 && started < n; pass++) {
+      for (var k = 0; k < imgs.length && started < n; k++) {
+        var s = st(imgs[k]);
+        if (pass === 0 ? s !== 'idle' : s !== 'bad') continue;
+        if (pass === 1 && tries(imgs[k]) >= MAXTRY) continue;
+        if (start(imgs[k], pass === 1)) started++;
+      }
+    }
+    return started;
+  }
+
+  function expire(ms) {
+    var now = Date.now(), n = 0;
+    for (var k = 0; k < imgs.length; k++) {
+      if (st(imgs[k]) !== 'loading') continue;
+      var t = Number(imgs[k].getAttribute('data-t') || 0);
+      if (t && now - t > ms) { imgs[k].setAttribute('data-state', 'bad'); n++; }
+    }
+    return n;
+  }
+
+  window.__whole = {
+    hold: false,
+    // 只读统计（收尾用），不挂新图
+    stats: function () {
+      var s = stats();
+      paint(s);
+      s.expired = 0;
+      s.started = 0;
+      return s;
+    },
+    // 一次调用做完「标超时 → 补满 → 统计」，避免 0.4 秒一轮三次往返
+    tick: function (ms, batch) {
+      if (this.hold) { var h = stats(); paint(h); h.expired = 0; h.started = 0; return h; }
+      var expired = expire(ms);
+      var before = stats();
+      var started = 0;
+      if (before.pending < batch && (before.idle || before.failed)) {
+        started = pump(batch - before.pending);
+      }
+      var s = stats();
+      paint(s);
+      s.expired = expired;
+      s.started = started;
+      return s;
+    }
+  };
+  paint(stats());
+  // 兜底自走：程序退出后 Python 不再 tick，页面自己慢慢补完剩下的。
+  // 后台标签页会被 Chrome 节流（一分钟才跑一次），所以只当兜底；
+  // 任务运行期间由 Python 每 0.4 秒 tick 一次，快得多。
+  setInterval(function () {
+    if (!window.__whole.hold) window.__whole.tick(__MS__, __BATCH__);
+  }, 5000);
+})();"""
+
+# 供 Python 驱动的入口：一次 evaluate 完成一轮调度 + 统计
+WHOLE_TICK_JS = """([ms, batch]) => {
+  const q = window.__whole;
+  return q ? q.tick(ms, batch) : null;
+}"""
+
+
+def _images_document(urls, note: str, label: str = "") -> str:
     """按顺序把地址排成同一页：只有 <img>，没有站点 CSS/JS，也不用落地文件。
 
-    data-src 留一份原始地址：重试时要按原地址重挂（能吃 HTTP 缓存），
-    不能拿已经带过 `?r=` 的 src 再拼一层。
+    刻意**不写 src**：地址留在 data-src 里，由 WHOLE_QUEUE_JS 按批灌进去。
+    一次挂 81 张会被站点掐连接，这是这一版最主要的变化。
     """
     imgs = "".join(
-        f'<img src="{html_lib.escape(u, quote=True)}" '
-        f'data-src="{html_lib.escape(u, quote=True)}" alt="">'
+        f'<img data-src="{html_lib.escape(u, quote=True)}" data-state="idle" alt="">'
         for u in urls
     )
-    return _merged_document(imgs, note)
+    queue_js = (
+        WHOLE_QUEUE_JS
+        .replace("__ROUNDS__", str(WHOLE_QUEUE_ROUNDS))
+        .replace("__MS__", str(int(WHOLE_IMAGE_TIMEOUT * 1000)))
+        .replace("__BATCH__", str(WHOLE_QUEUE_BATCH))
+    )
+    return _merged_document(imgs, note, queue_js, label)
 
 
 # --------------------------------------------------------------------------- #
@@ -379,9 +546,20 @@ def _failed_indexes(page, limit: int) -> list[int]:
     return [int(v) for v in got]
 
 
-def _failed_count(page) -> int:
+def _failed_pending(page) -> tuple[int, int]:
+    """(已明确失败, 还在下载)。
+
+    必须分开看：补图脚本超时放行后，图既没 load 也没 error，仍是 pending。
+    只数 failed 会把「还在传」当成「已补齐」——上一版就是这么误报的。
+    """
     stats = _image_stats(page)
-    return stats[2] if stats else 0
+    if not stats:
+        return 0, 0
+    return stats[2], stats[1]
+
+
+def _failed_count(page) -> int:
+    return _failed_pending(page)[0]
 
 
 def _retry_failed_images(page, ctl: Controller, log, rounds: int = 2,
@@ -395,17 +573,21 @@ def _retry_failed_images(page, ctl: Controller, log, rounds: int = 2,
     第 1 轮用**原地址**重挂：站点图带 `cache-control: max-age=31536000`，
     原地址能命中 HTTP 缓存，不必再让慢站重新出图。
     第 2 轮才加 `?r=` 破缓存——它会让每张都重新下载，非必要不用。
+
+    注意：这个函数只负责「明确失败」的图。整组图片路径已经改用页面内滑动
+    窗口队列（WHOLE_QUEUE_JS），不再需要它；逐页合并的旧路径还会用到。
     """
     deadline = time.time() + max(0.0, budget)
     for attempt in range(1, max(1, rounds) + 1):
         if ctl.stopped:
             break
-        left = _failed_count(page)
+        left, pending = _failed_pending(page)
         if not left:
             return 0
         bust = attempt > 1
         how = "原地址（走缓存）" if attempt == 1 else "加时间戳（破缓存）"
-        log(f"有 {left} 张图没取到（站点掐了 HTTP/2 连接），"
+        tail = f"，另有 {pending} 张仍在下载" if pending else ""
+        log(f"有 {left} 张图没取到（站点掐了 HTTP/2 连接）{tail}，"
             f"用{how}分批补第 {attempt} 轮，每批 {REPAIR_BATCH} 张…")
         stuck = 0
         while not ctl.stopped and time.time() < deadline:
@@ -426,21 +608,27 @@ def _retry_failed_images(page, ctl: Controller, log, rounds: int = 2,
                 stuck = 0
             if remain:
                 log(f"补图 {left - remain}/{left}（还剩 {remain} 张）")
-        remain = _failed_count(page)
-        if not remain:
+        remain, pending = _failed_pending(page)
+        if not remain and not pending:
             log(f"补图完成：{left} 张全部补齐")
             return 0
+        if not remain:
+            # 失败清零但还有在传的：不算补完，交给调用方继续等
+            log(f"补图发起完成：{left} 张已重挂，其中 {pending} 张还在下载")
+            return 0
         if ctl.stopped or time.time() >= deadline:
-            return remain
+            break
     return _failed_count(page)
 
 
-def _wait_budget(total: int, per_image: float = 3.0,
-                 floor: float = 60.0, cap: float = 420.0) -> float:
-    """按张数估算等图预算：站点出图慢时（实测 3~5 秒/张）固定预算必然不够。
+def _wait_budget(total: int, per_image: float = 6.0,
+                 floor: float = 60.0, cap: float = 900.0) -> float:
+    """按张数估算等图预算：站点出图慢时（实测 3~10 秒/张）固定预算必然不够。
 
-    per_image 取 3 秒是实测中位值：81 张 → 243 秒，够把整组下完；
-    张数少时不低于 floor（60 秒），再长也不超过 cap（7 分钟）。
+    per_image 取 6 秒是实测偏上界。实测吞吐约 0.3~0.35 张/秒（12 张并发、
+    站点侧限速，跟并发数无关）：81 张约 267 秒、155 张约 441 秒。
+    所以要按张数放大，不能写死；155 张给到 600 秒才刚够，cap 放到 900 秒
+    是给 200~300 张的图集留余量。张数少时不低于 floor（60 秒）。
     """
     return max(float(floor), min(float(cap), max(0, int(total)) * per_image))
 
@@ -448,19 +636,22 @@ def _wait_budget(total: int, per_image: float = 3.0,
 def _prune_broken_images(page) -> int:
     """删掉合并页里确实加载失败的图，否则黑底上只剩几个 1px 小点，看着像“一条虚线”。
 
-    只删「已经结束加载但宽高≤1」的图：还在下载中的图片不能算坏图，
-    否则会在加载完成前被误删。
+    整组页的图带 data-state / data-try：只删「bad 且已经试满轮数」的，
+    idle（排队）/ loading（在传）/ 还能重试的一张都不能动。
+    旧路径的图没有这些属性，退回「已结束加载但宽高≤1」的判定。
     """
+    script = """() => { let n = 0;
+         document.querySelectorAll('#merged-auto img').forEach(i => {
+           const st = i.getAttribute('data-state');
+           const tr = Number(i.getAttribute('data-try') || 0);
+           const dead = st ? (st === 'bad' && tr >= MAXTRY)
+                           : (i.complete && i.naturalWidth <= 1);
+           if (dead) { i.remove(); n++; }
+         });
+         return n; }"""
     try:
         return int(
-            page.evaluate(
-                """() => { let n = 0;
-                     document.querySelectorAll('#merged-auto img').forEach(i => {
-                       if (i.complete && i.naturalWidth <= 1) { i.remove(); n++; }
-                     });
-                     return n; }"""
-            )
-            or 0
+            page.evaluate(script.replace("MAXTRY", str(WHOLE_QUEUE_ROUNDS))) or 0
         )
     except Exception:
         return 0
@@ -469,13 +660,129 @@ def _prune_broken_images(page) -> int:
 # --------------------------------------------------------------------------- #
 # 快路径：整组地址直接排一页
 # --------------------------------------------------------------------------- #
-def _render_image_list(page, urls, source: str, ctl: Controller, log) -> bool:
+def _whole_stats(page):
+    """读页面里队列的统计（不改状态、不挂新图），拿不到返回 None。
+
+    返回 dict：total / loaded / pending / failed（还可重试）/ dead（试满放弃）/ idle。
+    """
+    try:
+        data = page.evaluate(
+            "() => { const q = window.__whole; return q ? q.stats() : null; }"
+        )
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _hold_whole(page) -> None:
+    """暂停队列：不再挂新图（在途的让它传完）。用户点“停止”时用。"""
+    try:
+        page.evaluate("() => { if (window.__whole) window.__whole.hold = true; }")
+    except Exception:
+        pass
+
+
+def _wait_whole(page, ctl: Controller, log, budget: float):
+    """驱动页面队列把整组图下完，最多 budget 秒。返回最后一次进度 dict 或 None。
+
+    **节奏由 Python 控制**：每 0.4 秒调一次 `tick(超时毫秒, 批量)`，一次调用里
+    做完「把在传太久的标 bad → 补满在途 → 统计」。页面里没有 setTimeout，
+    所以后台标签页被 Chrome 节流也不会卡住（evaluate 走 CDP，不排队）。
+    """
+    started = time.time()
+    deadline = started + max(0.0, budget)
+    timeout_ms = int(WHOLE_IMAGE_TIMEOUT * 1000)
+    last_log = 0.0
+    last_sig = None
+    stall = 0.0
+    info = None
+    while time.time() < deadline:
+        if ctl.stopped:
+            _hold_whole(page)
+            break
+        try:
+            info = page.evaluate(WHOLE_TICK_JS, [timeout_ms, WHOLE_QUEUE_BATCH])
+        except Exception:
+            return None
+        if not isinstance(info, dict):
+            return None
+
+        loaded = int(info.get("loaded") or 0)
+        pending = int(info.get("pending") or 0)
+        failed = int(info.get("failed") or 0)
+        dead = int(info.get("dead") or 0)
+        idle = int(info.get("idle") or 0)
+        total = int(info.get("total") or 0)
+        # 全部到终态（下好了，或三次都失败）就收工，不必等满预算
+        if total and loaded + dead >= total:
+            break
+
+        now = time.time()
+        if log and now - last_log >= 15:
+            last_log = now
+            bits = [f"已下 {loaded}/{total}"]
+            if pending:
+                bits.append(f"在传 {pending}")
+            if idle:
+                bits.append(f"排队 {idle}")
+            if failed:
+                bits.append(f"待重试 {failed}")
+            if dead:
+                bits.append(f"放弃 {dead}")
+            expired = int(info.get("expired") or 0)
+            log(f"整组 {total} 张 · {' · '.join(bits)}"
+                f"（已等 {int(now - started)} 秒，最多 {int(budget)} 秒）")
+            if expired:
+                log(f"有 {expired} 张卡了超过 {int(WHOLE_IMAGE_TIMEOUT)} 秒，已重新挂")
+
+        sig = (loaded, pending, failed, dead, idle)
+        if sig == last_sig:
+            stall += 0.4
+            # 每 45 秒一定会有一批 expire，所以长时间没变化只能是站点彻底不响应
+            if stall >= 180.0:
+                log("连续 3 分钟没有任何进展，站点已不响应，先收工（窗口里仍会继续尝试）")
+                break
+        else:
+            stall = 0.0
+            last_sig = sig
+        if not ctl.sleep(0.4):
+            break
+    return info
+
+
+def _set_other_queues(page, hold: bool, log=None) -> int:
+    """暂停 / 恢复其它标签页里还在跑的整组下载队列。
+
+    两个队列同时跑就是 24 个并发，站点会限速到两边都下不完（实测 155 张那次
+    20 秒只下 3 张）。所以新任务开始时先让旧的歇着，跑完再放它自己继续。
+    """
+    try:
+        pages = [p for p in page.context.pages if p is not page]
+    except Exception:
+        return 0
+    n = 0
+    for p in pages:
+        try:
+            hit = p.evaluate(
+                "(h) => { const q = window.__whole; if (!q) return false; q.hold = h; return true; }",
+                hold,
+            )
+        except Exception:
+            continue
+        if hit:
+            n += 1
+    if log and hold and n:
+        log(f"另外 {n} 个标签页里还有没下完的图，先暂停（避免两边抢站点并发），等这页跑完再放它继续")
+    return n
+
+
+def _render_image_list(page, urls, source: str, ctl: Controller, log, label: str = "") -> bool:
     """把整组地址渲染成一页（合并完成即止，不自动滚动）。渲染成功返回 True。"""
     total = len(urls)
     log(f"第 1 页就带着整组图片地址：{total} 张（来源 {source}），不必逐页翻，直接排成一页")
     try:
         page.set_content(
-            _images_document(urls, f"整组 {total} 张 · 正在加载…"),
+            _images_document(urls, f"整组 {total} 张 · 正在加载…", label),
             wait_until="domcontentloaded",
         )
     except Exception as exc:
@@ -483,64 +790,83 @@ def _render_image_list(page, urls, source: str, ctl: Controller, log) -> bool:
         log(f"渲染整组图片页失败：{detail}（回退到逐页合并）")
         return False
 
-    started = time.time()
-    budget = _wait_budget(total)
-    # 先等一小段打个底（够排出版面、算出大概高度）；合并后不自动滚动，
-    # 所以剩下的图只能在这里等，滚动不再是“边滚边下”的缓冲。
-    warm = min(budget, 90.0)
-    log(f"正在等图片加载（同一浏览器会话内直接引用地址，不下载到本地）："
-        f"先等最多 {int(warm)} 秒打个底；合并后不自动滚动，剩下的图在任务结束后仍会在窗口里继续加载")
-    _wait_images(page, ctl, warm, min_width=1, label=f"整组 {total} 张 · ", steady=15.0,
-                 log=log)
-    if ctl.stopped:
-        return True
-    # 先补一轮“明确失败”的（原地址走缓存，代价低）；大批仍在下载的不折腾，
-    # 让它们继续跑——重挂反而会把已经在传的连接推倒重来。
-    # 预算必须按“一张一张补”估：补图是分批的，45 秒只够补二三十张。
-    if (_image_stats(page) or (0, 0, 0, 0))[2]:
-        _retry_failed_images(page, ctl, log, rounds=2,
-                             budget=max(120.0, min(300.0, budget)))
+    _set_other_queues(page, True, log)
 
-    stats = _image_stats(page) or (0, 0, 0, total)
-    if stats[1] and not ctl.stopped:
-        remaining = max(0.0, budget - (time.time() - started))
-        if remaining > 0:
-            log(f"还有 {stats[1]} 张在下载（站点出图慢），继续等它们下完（不会自动滚动）")
-            _wait_images(page, ctl, remaining, min_width=1,
-                         label=f"整组 {total} 张 · ", steady=15.0, log=log)
-            if (_image_stats(page) or (0, 0, 0, 0))[2] and not ctl.stopped:
-                _retry_failed_images(page, ctl, log, rounds=2,
-                                     budget=max(60.0, min(240.0, remaining)))
+    budget = _wait_budget(total)
+    log(f"正在等图片加载（同一浏览器会话内直接引用地址，不下载到本地）："
+        f"始终只挂 {WHOLE_QUEUE_BATCH} 张、下完一张补一张，避免一次挂 {total} 张被站点掐连接；"
+        f"单张超过 {int(WHOLE_IMAGE_TIMEOUT)} 秒没回来就重新挂，最多挂 {WHOLE_QUEUE_ROUNDS} 次；"
+        f"最多等 {int(budget)} 秒")
+
+    info = _wait_whole(page, ctl, log, budget)
+    if info is None and not ctl.stopped:
+        # 队列没跑起来（脚本被拦或执行异常）：退回逐张等待 + 分批补图
+        log("页面内下载队列没起来，退回逐张等待")
+        _wait_images(page, ctl, budget, min_width=1, label=f"整组 {total} 张 · ",
+                     steady=20.0, log=log)
+        if (_image_stats(page) or (0, 0, 0, 0))[2] and not ctl.stopped:
+            _retry_failed_images(page, ctl, log, rounds=2,
+                                 budget=max(120.0, min(300.0, budget)))
+        info = _whole_stats(page)
+        if info is None:
+            stats = _image_stats(page) or (0, 0, 0, total)
+            info = {"loaded": stats[0], "pending": stats[1], "failed": stats[2],
+                    "dead": 0, "idle": 0, "total": stats[3]}
+    elif info is None:
+        # 一开跑就被停止：别再去等满预算
+        stats = _image_stats(page) or (0, 0, 0, total)
+        info = {"loaded": stats[0], "pending": stats[1], "failed": stats[2], "dead": 0,
+                "idle": max(0, stats[3] - stats[0] - stats[1] - stats[2]),
+                "total": stats[3]}
+
+    loaded = int(info.get("loaded") or 0)
+    pending = int(info.get("pending") or 0)
+    failed = int(info.get("failed") or 0)
+    dead = int(info.get("dead") or 0)
+    idle = int(info.get("idle") or 0)
+    total = int(info.get("total") or total)
+    settled = bool(total) and loaded + dead >= total
 
     try:
-        count = int(page.evaluate("() => document.images.length") or 0)
         height = int(page.evaluate("() => document.documentElement.scrollHeight") or 0)
     except Exception:
-        count, height = 0, 0
+        height = 0
     view = _window_metrics(page)
 
     size_note = f"，可视区域 {view[0]}×{view[1]}" if view else ""
-    log(f"已排成同一页：{count}/{total} 张图片，页面高度 {height}px{size_note}")
-    if not count:
+    log(f"已排成同一页：{loaded}/{total} 张图片下完，页面高度 {height}px{size_note}")
+    if not loaded:
         log("一张图都没加载出来：先别关窗口，按 F12 看 Network 里图片的状态码（常见是 403 / 需要登录）")
-    _set_bar(page, f"整组 {total} 张 · 已排 {count} 张 · 高度 {height}px")
 
-    final = _image_stats(page)
-    if final:
-        notes = []
-        if final[2]:
-            notes.append(f"{final[2]} 张坏图")
-        if final[1]:
-            notes.append(f"{final[1]} 张还没下完")
-        tail = f"（{'，'.join(notes)}）" if notes else "（全部到位）"
-        log(f"合并页已就绪：{final[0]}/{final[3]} 张图片可见{tail}；未自动滚动")
-        _set_bar(page, f"整组 {total} 张 · 已加载 {final[0]}/{final[3]} · 高度 {height}px")
-        if final[2]:
-            removed = _prune_broken_images(page)
-            if removed:
-                log(f"{removed} 张分批补了两轮仍没取到，已从页面移除（站点持续拒连时才会这样）")
+    todo = pending + idle + failed
+    if todo and not ctl.stopped:
+        bits = []
+        if pending:
+            bits.append(f"{pending} 张在传")
+        if idle:
+            bits.append(f"{idle} 张排队")
+        if failed:
+            bits.append(f"{failed} 张待重试")
+        log(f"合并页已就绪：{loaded}/{total} 张下完（{'，'.join(bits)}）；"
+            f"窗口别关，页面会自己隔几秒继续补；未自动滚动")
+    elif todo:
+        log(f"已按停止中断：{loaded}/{total} 张下完（剩余 {todo} 张没再挂）；未自动滚动")
+    elif dead:
+        log(f"合并页已就绪：{loaded}/{total} 张下完（{dead} 张试满 "
+            f"{WHOLE_QUEUE_ROUNDS} 次仍失败）；未自动滚动")
     else:
-        log("合并页已就绪；未自动滚动")
+        log(f"合并页已就绪：{loaded}/{total} 张全部下完；未自动滚动")
+
+    if settled:
+        _set_bar(page, f"整组 {total} 张 · 已下 {loaded}/{total} · 高度 {height}px")
+
+    # 只删「试满轮数仍失败」的图；排队 / 在传 / 还能重试的一张都不能动
+    if dead and settled and not ctl.stopped:
+        removed = _prune_broken_images(page)
+        if removed:
+            log(f"{removed} 张试满 {WHOLE_QUEUE_ROUNDS} 次仍没取到，已从页面移除（站点持续拒连时才会这样）")
+
+    _set_other_queues(page, False)      # 放其它标签页的队列自己去补
     return True
 
 
@@ -558,6 +884,7 @@ def run_merge(page, ctx, cfg: Config, ctl: Controller, log) -> None:
     dropped_total = 0
     # 站点把 grey.gif 占位换成真实地址要好几秒，等待时间随“翻页后等待”放大
     wait_budget = min(30.0, max(8.0, float(cfg.settle) * 6))
+    label = _page_label(cfg.url)      # 合并页标题带上这篇的编号，方便按窗口标题认标签页
 
     for n in range(1, total + 1):
         if ctl.stopped:
@@ -583,7 +910,7 @@ def run_merge(page, ctx, cfg: Config, ctl: Controller, log) -> None:
         if n == 1 and cfg.whole_first:
             ctl.sleep(max(0.0, min(3.0, float(cfg.settle))))   # 给站点脚本一点时间铺数据
             urls, source = _collect_whole_image_urls(page)
-            if urls and _render_image_list(page, urls, source, ctl, log):
+            if urls and _render_image_list(page, urls, source, ctl, log, label):
                 return
             if urls:
                 log("整组图片页没渲染成功，回退到逐页合并")
@@ -608,7 +935,7 @@ def run_merge(page, ctx, cfg: Config, ctl: Controller, log) -> None:
     body = "".join(parts)
     try:
         page.set_content(
-            _merged_document(body, f"已合并 {len(parts)} 页 · 正在加载图片…"),
+            _merged_document(body, f"已合并 {len(parts)} 页 · 正在加载图片…", label=label),
             wait_until="domcontentloaded",
         )
     except Exception as exc:

@@ -30,8 +30,8 @@ assert str(ui.distance_box.cget("state")) == "disabled"
 assert str(ui.sel_box.cget("state")) == "disabled"
 print("scroll mode UI OK:", cfg_scroll.page_mode)
 
-# “重新滚动”按钮：默认灰；合并 / 只滚动跑完任务自己结束，按钮亮起；开始重新滚动又置灰
-assert str(ui.rescroll_btn.cget("state")) == "disabled"
+# “重新滚动”跟任务解耦：一打开就能点（窗口里有没有页面等点下去再说）
+assert str(ui.rescroll_btn.cget("state")) == "normal", "程序刚打开就该能点重新滚动"
 ui.q.put(("done", ("完成 · 页面留在窗口里", True)))
 ui._drain()
 root.update()
@@ -101,7 +101,7 @@ print("speed slider OK:", ui.speed_hint.get())
 ui.log("界面测试")
 root.update()
 
-# “停止”只结束任务：状态栏提示窗口保留，“开始”立即可点，暂停/停止/重新滚动置灰
+# “停止”只结束任务：状态栏提示窗口保留，“开始”立即可点，重新滚动仍可点（页面还在窗口里）
 ui.ctl = app.Controller()
 ui._busy = True
 ui.stop()
@@ -109,12 +109,13 @@ root.update()
 assert "保留" in ui.status.get(), ui.status.get()
 assert str(ui.start_btn.cget("state")) == "normal"
 assert str(ui.stop_btn.cget("state")) == "disabled"
-assert str(ui.rescroll_btn.cget("state")) == "disabled"
-# 停止后迟到的“完成”通知不能把按钮又打开
+assert str(ui.rescroll_btn.cget("state")) == "normal", "停止后页面还在窗口里，重新滚动不该变灰"
+# 停止后迟到的“完成”通知不能把状态栏盖掉，也不该改变按钮状态
 ui.q.put(("done", ("完成", True)))
 ui._drain()
 root.update()
-assert str(ui.rescroll_btn.cget("state")) == "disabled", "已停止后不应再亮起重新滚动"
+assert str(ui.rescroll_btn.cget("state")) == "normal", "停止后仍可重新滚动"
+assert "保留" in ui.status.get(), ui.status.get()
 print("stop keeps window OK:", ui.status.get())
 
 # 再点“开始”：先把上一个任务收尾，浏览器窗口复用——不关旧窗口，也不新开窗口
@@ -142,7 +143,7 @@ try:
 finally:
     app.App._worker = _orig_worker
 
-# “每次开始编号 +1”：勾上后点“开始”，本次用当前编号，界面与配置立刻换成下一篇
+# “开始前编号 +1”：勾上后点“开始”直接打开下一篇（编号先 +1 再打开），勾选即时生效
 started.clear()
 ui._busy = True
 ui.ctl.mark_done()                   # 上一个任务已收尾，别让 start 白等
@@ -150,20 +151,36 @@ ui.vars["keep_login"].set(False)
 ui.vars["auto_next"].set(True)
 ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
 root.update()
-assert "3739" in ui.next_hint.get() and "3740" in ui.next_hint.get(), ui.next_hint.get()
+assert "3740" in ui.next_hint.get(), ui.next_hint.get()
 seen = []
 app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
 try:
     ui.start()
 finally:
     app.App._worker = _orig_worker
-assert seen and seen[-1].endswith("/3739.html"), f"本次应打开 3739，实际 {seen}"
+assert seen and seen[-1].endswith("/3740.html"), f"勾选后本次就该打开 3740，实际 {seen}"
 assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
-assert json.load(open(_cfg_path, encoding="utf-8"))["url"].endswith("/3740.html"), "下一篇要写进配置"
-assert "3740" in ui.next_hint.get() and "3741" in ui.next_hint.get(), ui.next_hint.get()
+assert json.load(open(_cfg_path, encoding="utf-8"))["url"].endswith("/3740.html"), "打开的这篇要写进配置"
+assert "3741" in ui.next_hint.get(), ui.next_hint.get()
 print("auto next OK:", ui.next_hint.get())
 
-# 网址里没有编号：取消勾选就不再提示；勾着的时候 _read_config 应该拒绝（这里只验提示）
+# 不勾选：仍旧打开框里那篇，界面不动
+ui._busy = False                     # 没有真任务在跑，别让 start 去等上一个收尾
+ui.vars["auto_next"].set(False)
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
+root.update()
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui.start()
+finally:
+    app.App._worker = _orig_worker
+assert seen and seen[-1].endswith("/3739.html"), f"不勾选就该原样打开 3739，实际 {seen}"
+assert ui.vars["url"].get().endswith("/3739.html"), ui.vars["url"].get()
+print("auto next off OK:", ui.vars["url"].get())
+
+# 网址里没有编号：勾着只给提示，取消勾选提示就消失
+ui.vars["auto_next"].set(True)
 ui.vars["url"].set("https://a.com/x/list?id=2")
 root.update()
 assert "没有编号" in ui.next_hint.get(), ui.next_hint.get()

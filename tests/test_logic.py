@@ -62,6 +62,8 @@ class FakePage:
         self.mouse = FakeMouse(self)
         self.keyboard = FakeKeyboard()
         self.closed = False
+        self.visible = "visible"      # document.visibilityState
+        self.focused = False          # document.hasFocus()
 
     @property
     def url(self):
@@ -83,6 +85,9 @@ class FakePage:
         return types.SimpleNamespace(status=200)
 
     def evaluate(self, script, arg=None):
+        # “重新滚动”挑当前标签页：可见性 / 焦点
+        if "visibilityState" in script:
+            return [self.visible, self.focused]
         # 整组图片快路径：第 1 页的隐藏域里带着所有图片地址
         if "imgData" in script and self.ctx.whole_urls:
             return {
@@ -150,6 +155,9 @@ class FakePage:
     def close(self):
         self.closed = True
 
+    def is_closed(self):
+        return self.closed
+
 
 class FakeContext:
     def __init__(self, new_tab_on_click=False, not_found_from=None, empty_from=None,
@@ -184,7 +192,12 @@ class FakeChromium:
         return self.ctx
 
     def launch(self, **kwargs):
-        return types.SimpleNamespace(new_context=lambda **kw: self.ctx, close=lambda: None)
+        # is_connected：BrowserSession._alive() 会问一句，缺了会当成窗口已关掉
+        return types.SimpleNamespace(
+            new_context=lambda **kw: self.ctx,
+            close=lambda: None,
+            is_connected=lambda: True,
+        )
 
 
 class FakePlaywright:
@@ -484,6 +497,112 @@ def case_rescroll():
     print(f"case_rescroll OK 滚动 {ctx.scrolled}")
 
 
+def case_rescroll_front_tab():
+    """“重新滚动”滚窗口里正在看的那个标签页：手动开的新标签页也算，不看网址栏。"""
+    ctx = FakeContext(page_height=3000)
+    install_fake(ctx)
+    old = ctx.pages[0]
+    manual = ctx.new_page()
+    manual.idx = 2
+
+    # 有焦点的那页优先
+    manual.focused = True
+    assert app._front_page(ctx, old) is manual, "应滚有焦点的标签页"
+    # 窗口不在前台时拿不到焦点，只看可见性（后台标签页是 hidden）
+    manual.focused = False
+    old.visible = "hidden"
+    assert app._front_page(ctx, old) is manual, "应滚可见的那个标签页"
+    # 全都没线索（比如窗口被最小化）：退回上次任务那页
+    manual.visible = "hidden"
+    assert app._front_page(ctx, old) is old, "没线索时应退回上次任务那页"
+
+    # 真的跑一遍：滚的是手动开的那页，上次任务那页一点都不动
+    manual.visible = "visible"
+    sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+    sess._ctx, sess._page = ctx, old
+    logs = []
+    sess._log = logs.append
+    cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
+                     page_mode="scroll", keep_login=True)
+    ctl = app.Controller()
+    msg = sess._rescroll_job(cfg, ctl)
+
+    assert ctx.gotos == [], f"重新滚动不该打开网址：{ctx.gotos}"
+    assert ctx.scrolled.get(2, 0) >= 3000 - 860, ctx.scrolled
+    assert ctx.scrolled.get(1, 0) == 0, f"别去滚上次任务那页：{ctx.scrolled}"
+    assert msg == "已重新滚动", msg
+    assert any("当前正在看的这个标签页" in line for line in logs), logs
+    print(f"case_rescroll_front_tab OK 滚动 {ctx.scrolled}")
+
+
+def case_rescroll_without_job():
+    """程序刚打开、还没跑过任何任务（_ctx 为空）也能“重新滚动”：自己接上桌面上的窗口。
+
+    这就是“跟任务解耦”：按钮不靠“跑完一次任务”才亮，点下去接管已有窗口就滚。
+    """
+    ctx = FakeContext(page_height=3000)
+    install_fake(ctx)
+
+    class FakeBrowser:
+        def __init__(self, ctx):
+            self.contexts = [ctx]
+            self.closed = False
+
+        def is_connected(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    browser = FakeBrowser(ctx)
+    p = types.SimpleNamespace(
+        chromium=types.SimpleNamespace(connect_over_cdp=lambda endpoint: browser)
+    )
+    sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+    sess._p = p
+    assert sess._ctx is None, "一开始不该有连接（还没跑过任务）"
+
+    logs = []
+    sess._log = logs.append
+    cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
+                     page_mode="scroll", keep_login=True)
+    orig_endpoint, orig_name = app._devtools_endpoint, app._browser_name
+    app._devtools_endpoint = lambda profile: "http://127.0.0.1:9999"
+    app._browser_name = lambda endpoint: "Edg/120.0"
+    try:
+        msg = sess._rescroll_job(cfg, app.Controller())
+    finally:
+        app._devtools_endpoint, app._browser_name = orig_endpoint, orig_name
+
+    assert sess._ctx is ctx, "应接上桌面上还开着的那个窗口"
+    assert ctx.gotos == [], f"重新滚动不该打开网址：{ctx.gotos}"
+    assert ctx.scrolled.get(1, 0) >= 3000 - 860, ctx.scrolled
+    assert msg == "已重新滚动", msg
+    assert any("接上桌面上" in line for line in logs), logs
+    print(f"case_rescroll_without_job OK 滚动 {ctx.scrolled}")
+
+
+def case_rescroll_no_window():
+    """桌面上没有窗口时不去新起一个空窗口，只说明原因，按钮照样不崩。"""
+    sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+    sess._p = types.SimpleNamespace(chromium=types.SimpleNamespace())
+    logs = []
+    sess._log = logs.append
+    cfg = app.Config(url="https://a.com/long.html", speed=3000, settle=0,
+                     page_mode="scroll", keep_login=True)
+    orig_endpoint, orig_name = app._devtools_endpoint, app._browser_name
+    app._devtools_endpoint = lambda profile: None
+    app._browser_name = lambda endpoint: ""
+    try:
+        msg = sess._rescroll_job(cfg, app.Controller())
+    finally:
+        app._devtools_endpoint, app._browser_name = orig_endpoint, orig_name
+    assert sess._ctx is None, "没有窗口就别接"
+    assert "没法滚动" in msg, msg
+    assert any("没找到能滚的窗口" in line for line in logs), logs
+    print("case_rescroll_no_window OK:", msg)
+
+
 def case_live_speed():
     """运行中改速度：Controller 里的值立刻生效，非法值被忽略。"""
     ctl = app.Controller()
@@ -508,6 +627,29 @@ def case_live_speed():
     assert ctx.scrolled.get(1) == 3000, ctx.scrolled
     assert elapsed < 2.5, f"提速没生效？耗时 {elapsed:.2f}s"
     print(f"case_live_speed OK 耗时 {elapsed:.2f}s scrolled={ctx.scrolled}")
+
+
+def case_keep_tabs():
+    """点“开始”是新开标签页：上一篇必须留着（能回头对照），攒超上限才关最老的。"""
+    ctx = FakeContext()
+    sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+    sess._p = FakePlaywright(ctx)
+    cfg = app.Config(url="https://fake.local/1.html", pages=1, distance=300,
+                     speed=3000, settle=0)
+    ctl = app.Controller()
+
+    first = sess._acquire(cfg, ctl, False)
+    second = sess._acquire(cfg, ctl, False)
+    assert second is not first, "第二次应该是新开的标签页"
+    assert not first.closed, "上一篇要留着，不能像以前那样关掉"
+    assert sess._kept == [first], sess._kept
+
+    for _ in range(app.BrowserSession.MAX_KEPT_PAGES + 3):
+        sess._acquire(cfg, ctl, False)
+    assert len(sess._kept) == app.BrowserSession.MAX_KEPT_PAGES, len(sess._kept)
+    assert first.closed, "超出上限后最老的标签页要关掉"
+    assert not sess._page.closed, "当前任务那页不能关"
+    print(f"case_keep_tabs OK 保留 {len(sess._kept)} 个历史标签页")
 
 
 def case_mode_labels():
@@ -551,6 +693,10 @@ if __name__ == "__main__":
     case_merge_stops_at_empty()
     case_scroll_only()
     case_rescroll()
+    case_rescroll_front_tab()
+    case_rescroll_without_job()
+    case_rescroll_no_window()
     case_mode_labels()
+    case_keep_tabs()
     case_live_speed()
     print("\n全部逻辑用例通过")
