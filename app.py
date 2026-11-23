@@ -13,10 +13,11 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from tkinter import messagebox, ttk
 
 import merge
@@ -61,6 +62,37 @@ PAGE_MODES = ["点击下一页", "URL 递增（_2 _3 …）", "合并成一页",
 # 滚轮给“只认滚轮事件”的站点留着，代价是逐次派发、落地按帧，多少有阶梯感。
 SCROLL_LABELS = {"js": "脚本滚动（平滑·推荐）", "wheel": "鼠标滚轮（兼容）"}
 
+# 文章编号：网址末尾 `.html` 前的最后一串数字，可带 `_2` 这类分页后缀
+#   https://www.nnao.cc/Articles/Content/3739.html    -> 头 ".../3739"，编号 3739
+#   https://www.nnao.cc/Articles/Content/3739_2.html  -> 同样取 3739（_2 是页码，会丢掉）
+_NUM_URL_RE = re.compile(r"^(.*?)(\d+)((?:_\d+)?\.html)$", re.IGNORECASE)
+
+
+def pick_url_number(url: str) -> tuple[str, int, int] | None:
+    """拆出网址里的文章编号：返回 (前缀, 编号, 数字位数)；不像 .../3739.html 就返回 None。
+
+    位数是为了保留补零写法的宽度：0200.html +1 → 0201.html，而不是 201.html。
+    """
+    if not url:
+        return None
+    hit = _NUM_URL_RE.match(url.strip())
+    if not hit:
+        return None
+    digits = hit.group(2)
+    return hit.group(1), int(digits), len(digits)
+
+
+def bump_url_number(url: str, step: int = 1) -> str | None:
+    """把网址里的文章编号 +step，得到“下一篇”的地址；分页后缀 `_2` 一并丢掉（回到第一篇）。
+
+    3739.html +1 → 3740.html；3739_2.html +1 → 3740.html；地址里没有编号则返回 None。
+    """
+    hit = pick_url_number(url)
+    if hit is None:
+        return None
+    head, number, width = hit
+    return f"{head}{number + step:0{width}d}.html"
+
 
 # --------------------------------------------------------------------------- #
 # 配置
@@ -79,6 +111,7 @@ class Config:
     browser: str = "msedge"      # msedge / chrome / chromium
     keep_login: bool = True
     reset_top: bool = True
+    auto_next: bool = False      # 勾上后每次“开始”把网址里的文章编号 +1（本次用当前编号，跑完界面就换成下一篇）
 
 
 def load_config() -> Config:
@@ -113,7 +146,8 @@ class Controller:
         self._run = threading.Event()
         self._run.set()
         self._stop = threading.Event()
-        self._rescroll = threading.Event()
+        self._close = threading.Event()  # 真正关闭浏览器（关程序 / 再点“开始”时才置位）
+        self._done = threading.Event()   # 任务流程已跑完（浏览器窗口还在），UI 用它判断能否开下一个任务
         self._speed = 0                  # 0 = 未设置，用 cfg.speed；运行中 UI 会实时写入
         self._speed_lock = threading.Lock()
 
@@ -124,18 +158,28 @@ class Controller:
         self._run.set()
 
     def stop(self) -> None:
+        """停止任务，但浏览器窗口保留。"""
         self._stop.set()
-        self._run.set()          # 暂停状态下也要放行，线程才能退出
+        self._run.set()          # 暂停状态下也要放行，滚动循环才能退出
 
-    def request_rescroll(self) -> None:
-        """请求把当前页面再滚一遍（由 UI 线程调用，实际动作在 worker 里做）。"""
-        self._rescroll.set()
+    def request_close(self) -> None:
+        """停止任务并关闭浏览器（关闭程序 / 再点“开始”时用）。"""
+        self._stop.set()
+        self._run.set()
+        self._close.set()
 
-    def take_rescroll(self) -> bool:
-        if self._rescroll.is_set():
-            self._rescroll.clear()
-            return True
-        return False
+    def wait_close(self) -> None:
+        """一次性任务（run_job）点“停止”后：窗口先留着，等到关闭请求再真正关掉。"""
+        while not self._close.is_set():
+            time.sleep(0.15)
+
+    def mark_done(self) -> None:
+        """任务流程结束（浏览器窗口仍然保留），新任务可以复用这个窗口了。"""
+        self._done.set()
+
+    def wait_done(self, timeout: float) -> bool:
+        """等任务流程跑完；返回 False 表示超时。"""
+        return self._done.wait(max(0.0, timeout))
 
     @property
     def running(self) -> bool:
@@ -144,6 +188,10 @@ class Controller:
     @property
     def stopped(self) -> bool:
         return self._stop.is_set()
+
+    @property
+    def closing(self) -> bool:
+        return self._close.is_set()
 
     # ---- 实时速度：UI 线程写，worker 线程每个滚动周期读 ----
     def set_speed(self, value: int) -> None:
@@ -259,7 +307,7 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
 
 
 def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
-    """窗口保留期间“再滚一遍”：不重新抓取、不重新合并，只把当前这页从头滚到底。"""
+    """“再滚一遍”：不重新抓取、不重新合并，只把窗口里当前这页从头滚到底。"""
     try:
         page.bring_to_front()
     except Exception:
@@ -280,22 +328,7 @@ def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
     if bar:
         _set_bar(page, bar)          # 恢复合并页左下角的“已合并 N 页 · M 张图”
     if not ctl.stopped:
-        log("已重新滚到底：想再看一遍就再点“重新滚动”，点“停止”关闭浏览器")
-
-
-def _hold_open(page, cfg: Config, ctl: Controller, log, notify=None) -> None:
-    """合并 / 只滚动跑完后把窗口留给用户，并在这里响应“重新滚动”请求。"""
-    if notify:
-        notify("hold")
-    while not ctl.stopped:
-        if ctl.take_rescroll():
-            if notify:
-                notify("rescroll")
-            _rescroll_page(page, cfg, ctl, log)
-            if notify and not ctl.stopped:
-                notify("hold")
-        if not ctl.sleep(0.25):
-            return
+        log("已重新滚到底：想再看一遍就再点“重新滚动”")
 
 
 def _page_height(page) -> int:
@@ -410,11 +443,77 @@ def _scroll_distance_wheel(page, cfg: Config, ctl: Controller, distance: int) ->
 # --------------------------------------------------------------------------- #
 # 任务主流程
 # --------------------------------------------------------------------------- #
-def run_job(cfg: Config, log, ctl: Controller, headless: bool = False, notify=None) -> None:
-    """跑完整个任务。
+def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
+                     headless: bool = False):
+    """在已经打开的页面上跑一遍完整流程，返回最终停留的页面。
 
-    notify: 可选回调 notify(kind)，kind = "hold"（滚完了、窗口保留中）/
-    "rescroll"（正在重新滚动）。只有合并 / 只滚动两种模式会用到。
+    “怎么来的浏览器、跑完关不关”不在这里决定：一次性 run_job 和常驻的
+    BrowserSession 共用这一份流程，所以这里只碰 ctx / page。
+
+    合并 / 只滚动跑完就直接返回（任务自己结束）：浏览器是常驻的，页面留在窗口里
+    不关，再看一遍由界面上“重新滚动”另排一个任务来做。
+    """
+    if not headless and cfg.page_mode == "merge":
+        _maximize(ctx, page, log)     # 合并页要整屏看，可视高度 = 屏幕可用高度
+    total = max(1, int(cfg.pages))
+    state: dict = {}
+
+    if cfg.page_mode == "scroll":
+        _run_scroll(page, cfg, ctl, log)
+        if not ctl.stopped:
+            log("只滚动任务结束：页面滚到底就停在原处，窗口不关；要再看一遍点“重新滚动”，"
+                "要下一篇就点“开始”（同一窗口新开标签页）")
+        return page
+
+    if cfg.page_mode == "merge":
+        merge.run_merge(page, ctx, cfg, ctl, log)
+        if not ctl.stopped:
+            log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；要按当前速度看一遍点“重新滚动”，"
+                "要下一篇就点“开始”（同一窗口新开标签页）")
+        return page
+
+    if cfg.page_mode == "url":
+        parsed = parse_paged_url(cfg.url)
+        if parsed is None:
+            log("URL 递增模式只支持 .../xxx.html 或 .../xxx_2.html 这类地址（不支持带 ? 参数的链接）")
+            return page
+        start = parsed[1]
+        last = start + total - 1
+        log(f"URL 递增模式：第 {start} → {last} 页")
+        for n, index in enumerate(range(start, last + 1), start=1):
+            if ctl.stopped:
+                break
+            target = paged_url(cfg.url, index)
+            log(f"打开：{target}")
+            if not _goto(page, target, cfg, ctl, log, state):
+                break
+            _process_page(page, cfg, ctl, log, n, total)
+        return page
+
+    log(f"打开：{cfg.url}")
+    if not _goto(page, cfg.url, cfg, ctl, log, state):
+        return page
+    for n in range(1, total + 1):
+        if ctl.stopped:
+            break
+        _process_page(page, cfg, ctl, log, n, total)
+        if ctl.stopped:
+            break
+        if n < total:
+            page = _click_next(ctx, page, cfg, ctl, log)
+            if page is None:
+                log("未能继续翻页，任务提前结束")
+                break
+            if not ctl.sleep(max(0.0, float(cfg.settle))):
+                break
+    return page
+
+
+def run_job(cfg: Config, log, ctl: Controller, headless: bool = False) -> None:
+    """跑一次任务，浏览器随任务启停（命令行 / 测试用）。
+
+    界面走的是下面常驻的 BrowserSession：窗口只开一次，反复点“开始”不再新开。
+    这里跑完就关浏览器（一次性），所以合并 / 只滚动也直接结束、不留窗口。
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -427,80 +526,233 @@ def run_job(cfg: Config, log, ctl: Controller, headless: bool = False, notify=No
         try:
             browser, ctx = _launch(p, cfg, log, headless)
         except Exception as exc:
-            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
-            log(f"启动浏览器失败：{detail}")
-            if "already in use" in detail or "ProcessSingleton" in detail or "user data directory" in detail:
-                log("提示：browser-data 配置目录被占用。请关掉已打开的调试浏览器窗口，或取消勾选“记住登录状态”")
-            else:
-                log("提示：确认已安装 Microsoft Edge（或把“浏览器”改成 chromium 并执行 playwright install chromium）")
+            _explain_launch_error(exc, log)
             return
 
-        keep_open = cfg.page_mode in ("merge", "scroll")   # 合并页 / 只滚动都要留给用户看，结束后不关窗口
         try:
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            if not headless and cfg.page_mode == "merge":
-                _maximize(ctx, page, log)     # 合并页要整屏看，可视高度 = 屏幕可用高度
-            total = max(1, int(cfg.pages))
-            state: dict = {}
-
-            if cfg.page_mode == "scroll":
-                _run_scroll(page, cfg, ctl, log)
-                if not ctl.stopped:
-                    log("滚动完成：浏览器窗口会保持打开，可手动回看或点“重新滚动”再看一遍；点“停止”关闭浏览器")
-                    _hold_open(page, cfg, ctl, log, notify)
-                return
-
-            if cfg.page_mode == "merge":
-                merge.run_merge(page, ctx, cfg, ctl, log)
-                if not ctl.stopped:
-                    log("合并完成：停在页面顶部，未自动滚动；窗口会保持打开——可手动滚动查看，"
-                        "或点“重新滚动”按当前速度看一遍，点“停止”关闭浏览器")
-                    _hold_open(page, cfg, ctl, log, notify)
-                return
-
-            if cfg.page_mode == "url":
-                parsed = parse_paged_url(cfg.url)
-                if parsed is None:
-                    log("URL 递增模式只支持 .../xxx.html 或 .../xxx_2.html 这类地址（不支持带 ? 参数的链接）")
-                    return
-                start = parsed[1]
-                last = start + total - 1
-                log(f"URL 递增模式：第 {start} → {last} 页")
-                for n, index in enumerate(range(start, last + 1), start=1):
-                    if ctl.stopped:
-                        break
-                    target = paged_url(cfg.url, index)
-                    log(f"打开：{target}")
-                    if not _goto(page, target, cfg, ctl, log, state):
-                        break
-                    _process_page(page, cfg, ctl, log, n, total)
-            else:
-                log(f"打开：{cfg.url}")
-                if not _goto(page, cfg.url, cfg, ctl, log, state):
-                    return
-                for n in range(1, total + 1):
-                    if ctl.stopped:
-                        break
-                    _process_page(page, cfg, ctl, log, n, total)
-                    if ctl.stopped:
-                        break
-                    if n < total:
-                        page = _click_next(ctx, page, cfg, ctl, log)
-                        if page is None:
-                            log("未能继续翻页，任务提前结束")
-                            break
-                        if not ctl.sleep(max(0.0, float(cfg.settle))):
-                            break
+            _run_job_on_page(ctx, page, cfg, log, ctl, headless)
         finally:
+            # 点“停止”后窗口留给用户看一眼；正常跑完（含合并 / 只滚动）直接收尾。
+            if not headless and ctl.stopped:
+                ctl.wait_close()
+            ctl.mark_done()
             try:
-                if keep_open and not ctl.stopped:
-                    pass                      # 留给用户查看合并结果
-                elif browser is not None:
+                if browser is not None:
                     browser.close()
                 elif ctx is not None:
                     ctx.close()
             except Exception:
                 pass
+
+
+def _explain_launch_error(exc: Exception, log) -> None:
+    """启动浏览器的失败原因翻译成人话（两个入口共用）。"""
+    detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+    log(f"启动浏览器失败：{detail}")
+    if "already in use" in detail or "ProcessSingleton" in detail or "user data directory" in detail:
+        log("提示：browser-data 配置目录被占用。请关掉已打开的调试浏览器窗口，或取消勾选“记住登录状态”")
+    else:
+        log("提示：确认已安装 Microsoft Edge（或把“浏览器”改成 chromium 并执行 playwright install chromium）")
+
+
+# --------------------------------------------------------------------------- #
+# 常驻浏览器：整个程序只开一个窗口
+# --------------------------------------------------------------------------- #
+class BrowserSession:
+    """一个进程里只保留一个浏览器窗口，后续任务都复用它。
+
+    为什么非得单开一个线程：Playwright 的 sync API 把事件循环绑在创建它的线程上，
+    Browser / Context / Page 都只能在那个线程里用。所以浏览器在这儿创建、在这儿用、
+    在这儿关，UI 线程只通过 submit() 把任务丢进队列——这样窗口能跨任务活着，
+    也不会出现“对象被别的线程用坏”的问题。
+
+    复用规则：
+    - 浏览器还没开 / 用户手动把窗口关了 / 换了浏览器或“记住登录状态” → 重新启动一个；
+    - 否则在同一窗口里开一个新标签页跑任务，跑完把上一次任务留下的标签页关掉。
+    """
+
+    def __init__(self, log, on_finish) -> None:
+        self._log = log
+        self._on_finish = on_finish     # 任务结束回调：on_finish(msg, can_rescroll)
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+        self._p = None
+        self._browser = None
+        self._ctx = None
+        self._key: tuple | None = None
+        self._page = None
+        self._launch_failed = False
+
+    # ---------------------------- UI 线程 ---------------------------- #
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
+    def submit(self, cfg: Config, ctl: Controller, headless: bool = False,
+               rescroll: bool = False) -> None:
+        """排一个任务进去；浏览器线程还没起来就先起来。
+
+        rescroll=True：不在新页面里重跑流程，只把窗口里当前那页再滚一遍。
+        """
+        self._ensure_thread()
+        self._jobs.put((cfg, ctl, headless, rescroll))
+
+    def shutdown(self, timeout: float = 4.0) -> None:
+        """关掉程序时用：让线程收尾并关闭浏览器窗口。"""
+        if self._thread is None or not self._thread.is_alive():
+            return
+        self._jobs.put(None)
+        self._thread.join(timeout=max(0.0, timeout))
+
+    def _ensure_thread(self) -> None:
+        with self._start_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(target=self._main, name="browser-session", daemon=True)
+            self._thread.start()
+
+    # ---------------------------- 浏览器线程 ---------------------------- #
+    def _main(self) -> None:
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self._log("未安装 Playwright。请运行“安装依赖.bat”，或执行：pip install playwright")
+            self._launch_failed = True
+            while True:
+                job = self._jobs.get()
+                if job is None:
+                    return
+                job[1].mark_done()
+                self._on_finish("无法启动浏览器")
+            return
+
+        with sync_playwright() as p:
+            self._p = p
+            while True:
+                job = self._jobs.get()
+                if job is None:
+                    break
+                cfg, ctl, headless, rescroll = job
+                msg = "完成"
+                can_rescroll = False
+                try:
+                    if rescroll:
+                        msg = self._rescroll_job(cfg, ctl)
+                        can_rescroll = not ctl.stopped
+                    else:
+                        page = self._acquire(cfg, ctl, headless)
+                        self._page = _run_job_on_page(
+                            self._ctx, page, cfg, self._log, ctl, headless
+                        )
+                        # 合并 / 只滚动的页面留在窗口里，可以再点“重新滚动”看一遍
+                        can_rescroll = cfg.page_mode in ("merge", "scroll")
+                        if can_rescroll and not ctl.stopped:
+                            msg = "完成 · 页面留在窗口里"
+                except Exception as exc:                      # noqa: BLE001
+                    detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+                    self._log(f"运行出错：{exc.__class__.__name__}: {detail}")
+                    msg = "出错（详见日志）"
+                    if not self._alive():
+                        self._drop_browser("浏览器已断开")
+                finally:
+                    ctl.mark_done()
+                if ctl.stopped:
+                    continue        # 停止时界面已更新，不要再发“完成”把状态栏盖掉
+                self._on_finish(msg, can_rescroll)
+            self._close_browser()
+
+    def _rescroll_job(self, cfg: Config, ctl: Controller) -> str:
+        """把窗口里当前这页再滚一遍：不重新抓取、不重新合并。"""
+        page = self._page
+        if page is None or not self._alive():
+            self._log("窗口已经关掉了，没法重新滚动；点“开始”会重新打开一个窗口")
+            return "窗口已关闭，没法重新滚动"
+        try:
+            _rescroll_page(page, cfg, ctl, self._log)
+        except Exception as exc:                          # noqa: BLE001
+            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+            self._log(f"重新滚动失败：{exc.__class__.__name__}: {detail}")
+            if not self._alive():
+                self._drop_browser("浏览器已断开")
+            return "重新滚动失败（详见日志）"
+        return "已重新滚动"
+
+    # ---------------------------- 窗口复用 ---------------------------- #
+    @staticmethod
+    def _key_for(cfg: Config, headless: bool) -> tuple:
+        return (cfg.browser, bool(cfg.keep_login), bool(headless))
+
+    def _alive(self) -> bool:
+        if self._ctx is None:
+            return False
+        try:
+            if self._browser is not None and not self._browser.is_connected():
+                return False
+            _ = self._ctx.pages     # 窗口被手动关掉后，这里会抛 TargetClosedError
+            return True
+        except Exception:
+            return False
+
+    def _drop_browser(self, reason: str) -> None:
+        if self._ctx is None and self._browser is None:
+            return
+        self._log(f"{reason}：丢弃当前浏览器，下次任务会重新打开一个")
+        self._close_browser()
+
+    def _close_browser(self) -> None:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+            elif self._ctx is not None:
+                self._ctx.close()
+        except Exception:
+            pass
+        self._browser = self._ctx = self._page = None
+        self._key = None
+
+    def _acquire(self, cfg: Config, ctl: Controller, headless: bool):
+        """拿到这次任务要用的页面：必要时启动浏览器，能复用就复用同一个窗口。"""
+        key = self._key_for(cfg, headless)
+        if self._ctx is not None:
+            if self._key != key:
+                self._log("浏览器设置变了（浏览器 / 记住登录状态），重新打开一个窗口")
+                self._close_browser()
+            elif not self._alive():
+                self._log("上一个浏览器窗口已经关掉了，重新打开一个")
+                self._close_browser()
+
+        if self._ctx is None:
+            try:
+                self._browser, self._ctx = _launch(self._p, cfg, self._log, headless)
+            except Exception as exc:
+                _explain_launch_error(exc, self._log)
+                raise
+            self._key = key
+            page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+            self._page = page
+            return page
+
+        # 复用同一个窗口：先开新标签页，再把上一次任务留下的那个关掉，
+        # 顺序不能反——先关后开的话，最后一个标签页被关掉时窗口会跟着消失。
+        self._log("复用已打开的浏览器窗口（新任务在同一窗口里开一个标签页）")
+        old, self._page = self._page, None
+        page = self._ctx.new_page()
+        self._page = page
+        try:
+            if old is not None and old is not page and not old.is_closed():
+                old.close()
+        except Exception:
+            pass
+        if not cfg.keep_login:
+            # 不勾“记住登录状态”时，窗口是复用的，只能把上一个任务的 Cookie 清掉，
+            # 效果接近“换个干净的会话”，否则登录态会跨任务带过来。
+            try:
+                self._ctx.clear_cookies()
+            except Exception:
+                pass
+        return page
 
 
 # --------------------------------------------------------------------------- #
@@ -513,9 +765,13 @@ class App:
         self.q: queue.Queue = queue.Queue()
         self.ctl: Controller | None = None
         self.thread: threading.Thread | None = None
+        # 常驻浏览器：整个程序只开一个窗口，点多少次“开始”都复用它（见 BrowserSession）
+        self.session = BrowserSession(self.log, self._job_finished)
+        self._busy = False               # 当前有没有任务在跑（跑任务 / 重新滚动都算）
         self._speed_guard = False        # 调速条 / 输入框互相回写时防循环
         self._speed_after = None         # 调速日志防抖
         self._pending_speed = None
+        self._drain_after = None         # 日志队列轮询的 after id（关窗口前要取消）
 
         root.title("自动翻页滚动")
         root.minsize(560, 460)
@@ -533,10 +789,12 @@ class App:
             "keep_login": tk.BooleanVar(value=bool(self.cfg.keep_login)),
             "reset_top": tk.BooleanVar(value=bool(self.cfg.reset_top)),
             "whole_first": tk.BooleanVar(value=bool(self.cfg.whole_first)),
+            "auto_next": tk.BooleanVar(value=bool(self.cfg.auto_next)),
         }
         # 调速条的变量与输入框分开：Scale 只认数字，直接绑字符串变量会写出 "500.0"
         self.speed_scale_var = tk.DoubleVar(value=float(self.cfg.speed))
         self.speed_hint = tk.StringVar(value=f"{int(self.cfg.speed)} px/秒")
+        self.next_hint = tk.StringVar(value="")
 
         self._build()
 
@@ -627,6 +885,15 @@ class App:
             opts, text="整组地址直接排一页", variable=self.vars["whole_first"]
         )
         self.whole_box.pack(side="left", padx=4)
+        self.auto_box = ttk.Checkbutton(
+            opts, text="每次开始编号 +1", variable=self.vars["auto_next"]
+        )
+        self.auto_box.pack(side="left", padx=(10, 2))
+        ttk.Label(opts, textvariable=self.next_hint, foreground="#888780").pack(side="left")
+        # 网址 / 复选框一变就刷新“现在哪篇、下次哪篇”；放在控件都建好之后再挂 trace
+        self.vars["url"].trace_add("write", lambda *_a: self._sync_auto_next())
+        self.vars["auto_next"].trace_add("write", lambda *_a: self._sync_auto_next())
+        self._sync_auto_next()
         self._sync_page_mode()
 
         bar = ttk.Frame(root, padding=(10, 2, 10, 2))
@@ -653,7 +920,7 @@ class App:
         scr.pack(side="right", fill="y")
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.after(120, self._drain)
+        self._drain_after = self.root.after(120, self._drain)
 
     # ---------------------------- 调速 ---------------------------- #
     def _on_speed_text(self, *_args) -> None:
@@ -690,7 +957,11 @@ class App:
         self._apply_speed(value)
 
     def _running(self) -> bool:
-        return bool(self.thread and self.thread.is_alive())
+        """当前有没有任务在跑（跑任务 / 重新滚动都算）。
+
+        不能拿 self.thread.is_alive() 判断：浏览器线程是常驻的，永远活着。
+        """
+        return bool(self._busy and self.ctl is not None)
 
     def _apply_speed(self, value: int) -> None:
         """把速度写进 Controller：worker 每个滚动周期读一次，所以下一帧就变。"""
@@ -711,6 +982,21 @@ class App:
         value = self._pending_speed
         if value and self.ctl is not None and self._running() and not self.ctl.stopped:
             self.log(f"滚动速度改为 {value}px/s（已生效）")
+
+    # ---------------------------- 编号递增 ---------------------------- #
+    def _sync_auto_next(self) -> None:
+        """复选框旁的小字：勾上后提示“现在打开哪篇、下一次换成哪篇”。"""
+        if not getattr(self, "next_hint", None):
+            return
+        if not self.vars["auto_next"].get():
+            self.next_hint.set("")
+            return
+        hit = pick_url_number(self.vars["url"].get().strip())
+        if hit is None:
+            self.next_hint.set("网址里没有编号")
+            return
+        _, number, width = hit
+        self.next_hint.set(f"当前 {number:0{width}d} → 下次 {number + 1:0{width}d}")
 
     # ---------------------------- 模式联动 ---------------------------- #
     @staticmethod
@@ -750,36 +1036,43 @@ class App:
                     self.log_text.configure(state="disabled")
                 elif kind == "status":
                     self.status.set(payload)
-                elif kind == "hold":
-                    self.status.set("窗口保留中 · 可手动滚动，或点“重新滚动”按当前速度看一遍")
-                    self.pause_btn.configure(state="disabled", text="暂停")
-                    self.rescroll_btn.configure(state="normal")
-                elif kind == "rescroll":
-                    self.status.set("重新滚动中…")
-                    self.pause_btn.configure(state="normal", text="暂停")
-                    self.rescroll_btn.configure(state="disabled")
                 elif kind == "done":
-                    self._finish(payload)
+                    if self.ctl is not None and self.ctl.stopped:
+                        continue          # 已点“停止”：状态栏保持“已停止”，别被迟到的消息盖掉
+                    if isinstance(payload, tuple):
+                        msg, can_rescroll = payload
+                    else:
+                        msg, can_rescroll = payload, False
+                    self._finish(msg, can_rescroll)
         except queue.Empty:
             pass
-        self.root.after(120, self._drain)
+        try:
+            self._drain_after = self.root.after(120, self._drain)
+        except tk.TclError:
+            self._drain_after = None       # 窗口已经关了，别再排下一次
 
     # ---------------------------- 控制 ---------------------------- #
-    def _read_config(self) -> Config | None:
+    def _read_config(self, strict: bool = True) -> Config | None:
+        """把界面读成 Config。strict=False 用于关窗口时的保存：只取值、不弹窗。"""
+
+        def _bad(title: str, text: str) -> None:
+            if strict:
+                messagebox.showerror(title, text)
+
         try:
             pages = int(float(self.vars["pages"].get()))
             distance = int(float(self.vars["distance"].get()))
             speed = int(float(self.vars["speed"].get()))
             settle = float(self.vars["settle"].get())
         except ValueError:
-            messagebox.showerror("参数错误", "页数 / 距离 / 速度 / 等待 必须是数字")
+            _bad("参数错误", "页数 / 距离 / 速度 / 等待 必须是数字")
             return None
         if pages < 1 or distance < 0 or speed < 1 or settle < 0:
-            messagebox.showerror("参数错误", "页数≥1，距离≥0，速度≥1，等待≥0")
+            _bad("参数错误", "页数≥1，距离≥0，速度≥1，等待≥0")
             return None
         url = self.vars["url"].get().strip()
         if not url:
-            messagebox.showerror("参数错误", "请填写网址")
+            _bad("参数错误", "请填写网址")
             return None
         if not url.startswith(("http://", "https://", "file://")):
             url = "https://" + url
@@ -793,10 +1086,19 @@ class App:
         elif label == PAGE_MODES[1]:
             page_mode = "url"
         if page_mode == "url" and parse_paged_url(url) is None:
-            messagebox.showerror(
+            _bad(
                 "网址不支持 URL 递增",
                 "URL 递增模式需要形如 .../3738.html 或 .../3738_2.html 的地址，且不能带 ? 参数。\n"
                 "如果站点是点击翻页，请把“翻页方式”改回“点击下一页”。",
+            )
+            return None
+        auto_next = bool(self.vars["auto_next"].get())
+        if auto_next and bump_url_number(url) is None:
+            _bad(
+                "网址里没有可递增的编号",
+                "“每次开始编号 +1”需要网址末尾形如 .../3739.html（或 .../3739_2.html）的数字编号。\n"
+                f"当前网址：{url}\n\n"
+                "不想递增就取消勾选这个复选框。",
             )
             return None
         return Config(
@@ -812,14 +1114,29 @@ class App:
             browser=self.vars["browser"].get(),
             keep_login=bool(self.vars["keep_login"].get()),
             reset_top=bool(self.vars["reset_top"].get()),
+            auto_next=auto_next,
         )
 
     def start(self) -> None:
-        if self.thread and self.thread.is_alive():
-            return
         cfg = self._read_config()
         if cfg is None:
             return
+
+        # 上一个任务还在跑（正在滚 / 正在重新滚动）：先让它收尾。
+        # 浏览器窗口不再关闭——新任务直接复用同一个窗口开个新标签页。
+        if self._busy and self.ctl is not None:
+            self.log("上一个任务还没结束，先结束它（浏览器窗口复用，不新开）")
+            self.status.set("正在结束上一个任务…")
+            try:
+                self.root.update_idletasks()
+            except Exception:
+                pass
+            self.ctl.request_close()
+            if not self.ctl.wait_done(10.0):
+                self.status.set("上一个任务还在结束中，请稍后再点“开始”")
+                self.log("上一个任务还没停下来，请稍后再试")
+                return
+
         save_config(cfg)
         self.ctl = Controller()
         self.ctl.set_speed(cfg.speed)      # 以界面当前值为准，运行中随时可改
@@ -828,30 +1145,56 @@ class App:
         self.pause_btn.configure(state="normal", text="暂停")
         self.stop_btn.configure(state="normal")
         self.rescroll_btn.configure(state="disabled")
-        self.thread = threading.Thread(target=self._worker, args=(cfg,), daemon=True)
-        self.thread.start()
+        self._busy = True
+        self._worker(cfg, self.ctl)
+        self._advance_number(cfg)
 
-    def _worker(self, cfg: Config) -> None:
-        assert self.ctl is not None
-        try:
-            run_job(cfg, self.log, self.ctl, notify=self._notify)
-            msg = "已停止" if self.ctl.stopped else "完成"
-        except Exception as exc:                      # noqa: BLE001
-            self.log(f"运行出错：{exc.__class__.__name__}: {exc}")
-            msg = "出错（详见日志）"
-        self.q.put(("done", msg))
+    def _advance_number(self, ran: Config) -> None:
+        """跑起来之后把界面上的编号 +1：本次任务用 ran.url，下次点“开始”就是下一篇。
 
-    def _notify(self, kind: str) -> None:
-        """worker 线程 → UI 线程的状态通知（只放队列，不碰控件）。"""
-        self.q.put((kind, ""))
+        先起线程再改界面/配置，worker 拿到的 cfg 已经是当前这篇；万一中途停掉或出错，
+        编号照样前进（避免反复打开同一篇），日志里写明两边分别是哪篇。
+        """
+        if not ran.auto_next:
+            return
+        next_url = bump_url_number(ran.url)
+        if next_url is None:
+            return
+        self.vars["url"].set(next_url)     # 触发 trace，旁边的小字自动变成“当前 3740 → 下次 3741”
+        cfg = replace(ran, url=next_url)
+        save_config(cfg)
+        self.log(f"本次打开 {ran.url.rsplit('/', 1)[-1]}；编号 +1，下次“开始”打开 {next_url}")
+
+    def _worker(self, cfg: Config, ctl: Controller) -> None:
+        """把任务交给常驻浏览器线程（UI 线程只排队，不碰 Playwright 对象）。"""
+        self.session.submit(cfg, ctl)
+        self.thread = self.session.thread      # 只用来显示 / 调试，线程本身由 session 管
+
+    def _job_finished(self, msg: str, can_rescroll: bool = False) -> None:
+        """浏览器线程跑完一个任务 → 通知 UI（只在队列里排，不直接碰控件）。"""
+        self.q.put(("done", (msg, can_rescroll)))
 
     def rescroll(self) -> None:
-        """把当前页面再滚一遍：不重新抓取、不重新合并。"""
-        if self.ctl is None or not (self.thread and self.thread.is_alive()):
+        """把当前页面再滚一遍：不重新抓取、不重新合并。
+
+        任务已经结束、浏览器窗口还留着，所以在常驻线程里另排一个小任务来做，
+        这样“开始”不会被卡住，滚的时候也照样能暂停 / 停止。
+        """
+        if self._running():
             return
-        self.ctl.request_rescroll()
+        cfg = self._read_config(strict=False)
+        if cfg is None:
+            return
+        self.ctl = Controller()
+        self.ctl.set_speed(cfg.speed)
+        self._busy = True
+        self.status.set("重新滚动中…")
+        self.start_btn.configure(state="disabled")
+        self.pause_btn.configure(state="normal", text="暂停")
+        self.stop_btn.configure(state="normal")
         self.rescroll_btn.configure(state="disabled")
-        self.log("已请求重新滚动")
+        self.log("重新滚动：回到顶部，按当前速度再滚一遍（不重新抓取、不重新合并）")
+        self.session.submit(cfg, self.ctl, rescroll=True)
 
     def toggle_pause(self) -> None:
         if self.ctl is None:
@@ -868,26 +1211,39 @@ class App:
             self.log("继续")
 
     def stop(self) -> None:
-        if self.ctl is not None:
+        if self.ctl is not None and self._running():
             self.ctl.stop()
-            self.status.set("正在停止…")
-            self.log("收到停止指令")
+            self._busy = False
+            self.status.set("已停止 · 浏览器窗口保留，可继续手动查看")
+            self.log("已停止：任务结束，浏览器窗口保留；下次“开始”直接复用这个窗口")
+            self.start_btn.configure(state="normal")
+            self.pause_btn.configure(state="disabled", text="暂停")
+            self.stop_btn.configure(state="disabled")
+            self.rescroll_btn.configure(state="disabled")
 
-    def _finish(self, msg: str) -> None:
+    def _finish(self, msg: str, can_rescroll: bool = False) -> None:
+        """任务收尾：按钮全部恢复，合并 / 只滚动的页面还能点“重新滚动”再看一遍。"""
+        self._busy = False
         self.status.set(msg)
         self.start_btn.configure(state="normal")
         self.pause_btn.configure(state="disabled", text="暂停")
         self.stop_btn.configure(state="disabled")
-        self.rescroll_btn.configure(state="disabled")
+        self.rescroll_btn.configure(state="normal" if can_rescroll else "disabled")
 
     def on_close(self) -> None:
-        cfg = self._read_config()
+        if self._drain_after is not None:
+            try:
+                self.root.after_cancel(self._drain_after)
+            except Exception:
+                pass
+            self._drain_after = None
+        cfg = self._read_config(strict=False)   # 关窗口别弹窗：参数不合法就跳过保存
         if cfg is not None:
             save_config(cfg)
-        if self.ctl is not None:
-            self.ctl.stop()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=1.5)
+        if self.ctl is not None and self._busy:
+            self.ctl.request_close()
+            self.ctl.wait_done(3.0)
+        self.session.shutdown(timeout=4.0)      # 常驻浏览器线程收尾并关掉窗口
         self.root.destroy()
 
 

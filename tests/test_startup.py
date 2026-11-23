@@ -6,9 +6,22 @@ import tkinter as tk
 import app
 
 _orig = tk.Tk.mainloop
+_orig_init = app.App.__init__
+_current = {}
+
+
+def _init(self, root):
+    _orig_init(self, root)
+    _current["app"] = self          # 拿到实例，稍后走真正的“关窗口”流程
+
+
+app.App.__init__ = _init
+
 
 def _auto_close(self, *a, **kw):
-    self.after(800, self.destroy)
+    # 用 on_close() 关，而不是直接 destroy()：这样 also 走一遍真实的收尾
+    # （保存配置、取消日志轮询、关浏览器），关窗时不会冒出“invalid command name ..._drain”
+    self.after(800, lambda: _current["app"].on_close())
     _orig(self, *a, **kw)
 
 tk.Tk.mainloop = _auto_close

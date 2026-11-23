@@ -272,6 +272,32 @@ def case_stop():
     print(f"case_stop OK 耗时 {elapsed:.2f}s clicks={ctx.clicks}")
 
 
+def case_stop_keeps_window():
+    """非 headless：点“停止”只结束任务，浏览器窗口保留；收到关闭请求才真正关掉。"""
+    ctx = FakeContext()
+    install_fake(ctx)
+    logs = []
+    ctl = app.Controller()
+    cfg = app.Config(url="https://fake.local", pages=5, distance=2000, speed=800,
+                     settle=2, keep_login=True)
+    seen = {"closed_early": None}
+
+    def check():
+        seen["closed_early"] = ctx.closed
+
+    threading.Timer(0.3, ctl.stop).start()
+    threading.Timer(0.75, check).start()
+    threading.Timer(1.1, ctl.request_close).start()
+    start = time.time()
+    app.run_job(cfg, logs.append, ctl, headless=False)
+    elapsed = time.time() - start
+
+    assert seen["closed_early"] is False, "停止后浏览器不应被关闭"
+    assert elapsed >= 1.0, f"停止后应保留窗口等待关闭请求，实际 {elapsed:.2f}s 就退出了"
+    assert ctx.closed, "收到关闭请求后应真正关掉浏览器"
+    print(f"case_stop_keeps_window OK 等待 {elapsed:.2f}s")
+
+
 def case_pause():
     ctx = FakeContext()
     install_fake(ctx)
@@ -417,14 +443,13 @@ def case_merge_stops_at_empty():
 
 
 def case_scroll_only():
-    """只滚动模式：只打开一页、不点击、滚到底后保持窗口，等“停止”再收工。"""
+    """只滚动模式：只打开一页、不点击，滚到底任务自己结束（不再等“停止”）。"""
     ctx = FakeContext(page_height=3000)
     install_fake(ctx)
     logs = []
     ctl = app.Controller()
     cfg = app.Config(url="https://a.com/long.html", pages=9, distance=300,
                      speed=30000, settle=0, page_mode="scroll", keep_login=True)
-    threading.Timer(0.5, ctl.stop).start()
     start = time.time()
     app.run_job(cfg, logs.append, ctl, headless=True)
     elapsed = time.time() - start
@@ -434,36 +459,29 @@ def case_scroll_only():
     assert ctx.scrolled.get(1, 0) >= 3000 - 860, ctx.scrolled
     assert any("只滚动模式" in line for line in logs), logs
     assert any("已滚到底" in line for line in logs), logs
-    assert elapsed < 3, f"停止响应过慢：{elapsed:.2f}s"
+    assert any("任务结束" in line for line in logs), "滚完应自己结束：" + str(logs)
+    assert not ctl.stopped, "滚到底不该等用户点“停止”"
+    assert elapsed < 3, f"滚完应立刻返回，实际 {elapsed:.2f}s"
     print(f"case_scroll_only OK 滚动 {ctx.scrolled} 耗时 {elapsed:.2f}s")
 
 
 def case_rescroll():
-    """窗口保留期间点“重新滚动”：同一页回顶部再滚一遍，不重新打开网址、不重新合并。"""
+    """“重新滚动”：同一页回顶部再滚一遍，不重新打开网址、不重新合并。"""
     ctx = FakeContext(page_height=3000)
     install_fake(ctx)
-    logs, notes = [], []
+    page = ctx.pages[0]
+    logs = []
     ctl = app.Controller()
     cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
                      page_mode="scroll", keep_login=True)
 
-    def kick():
-        time.sleep(0.35)
-        ctl.request_rescroll()
-        end = time.time() + 5                     # 等它真的滚完再停，避免靠猜时间
-        while time.time() < end and not any("已重新滚到底" in l for l in logs):
-            time.sleep(0.05)
-        ctl.stop()
+    app._rescroll_page(page, cfg, ctl, logs.append)
 
-    threading.Thread(target=kick, daemon=True).start()
-    app.run_job(cfg, logs.append, ctl, headless=True, notify=notes.append)
-
-    assert ctx.gotos == ["https://a.com/long.html"], ctx.gotos
-    assert ctx.scrolled.get(1, 0) >= 2 * (3000 - 860), ctx.scrolled
+    assert ctx.gotos == [], f"重新滚动不应重新打开网址：{ctx.gotos}"
+    assert ctx.scrolled.get(1, 0) >= 3000 - 860, ctx.scrolled
     assert any("重新滚动" in line for line in logs), logs
     assert any("已重新滚到底" in line for line in logs), logs
-    assert "hold" in notes and "rescroll" in notes, notes
-    print(f"case_rescroll OK 滚动 {ctx.scrolled} notes={notes}")
+    print(f"case_rescroll OK 滚动 {ctx.scrolled}")
 
 
 def case_live_speed():
@@ -500,13 +518,30 @@ def case_mode_labels():
     print("case_mode_labels OK")
 
 
+def case_bump_number():
+    """网址里的文章编号 +1：找得准、分页后缀丢掉、补零保持宽度、不像就别乱改。"""
+    base = "https://www.nnao.cc/Articles/Content/"
+    assert app.bump_url_number(base + "3739.html") == base + "3740.html"
+    assert app.bump_url_number(base + "3739_2.html") == base + "3740.html", "分页后缀要丢掉"
+    assert app.bump_url_number(base + "0200.html") == base + "0201.html", "补零宽度要保持"
+    assert app.bump_url_number(base + "999.html", 3) == base + "1002.html"
+    assert app.bump_url_number(base + "v2/3739.html") == base + "v2/3740.html", "别把路径里的数字当编号"
+    assert app.pick_url_number(base + "3739.html") == (base, 3739, 4)
+    assert app.bump_url_number(base + "list?p=2") is None
+    assert app.bump_url_number("https://a.com/x/") is None
+    assert app.bump_url_number("") is None
+    print("case_bump_number OK")
+
+
 if __name__ == "__main__":
     case_basic()
     case_new_tab()
     case_js_mode()
     case_stop()
+    case_stop_keeps_window()
     case_pause()
     case_url_helpers()
+    case_bump_number()
     case_url_mode()
     case_url_mode_from_second()
     case_url_mode_404()

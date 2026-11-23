@@ -332,56 +332,107 @@ def _wait_real_images(page, ctl: Controller, budget: float, log=None, page_no: i
 # --------------------------------------------------------------------------- #
 # 图片等待 / 重试 / 清理
 # --------------------------------------------------------------------------- #
-def _retry_failed_images(page, ctl: Controller, log, rounds: int = 2,
-                         budget: float = 90.0) -> int:
-    """把没取到的图重挂一遍，返回重试后仍然失败的张数。
+# 一次同时挂几十张图，站点会直接掐掉一批 HTTP/2 连接（实测 104 张同挂：
+# 28 张 200、76 张 net::ERR_HTTP2_PROTOCOL_ERROR）。同一批地址改成每批 12 张、
+# 批内并发、批间串行之后，76/76 全部补回（约 1.4 秒/张）；批小到 6 张也能补回，
+# 但要多花 30% 时间。所以补图必须分批，而不是简单重挂。
+REPAIR_BATCH = 12
+REPAIR_IMAGE_TIMEOUT = 15.0     # 单张兜底：超过就认为这张本轮补不回来
 
-    一次挂几十张时，站点偶尔会掐掉一批连接（表现是一批图 naturalWidth=0，
-    并非真的没有权限）；重试一轮基本都能补回来。
+REPAIR_BATCH_JS = """(args) => {
+  const [idxs, bust, timeout] = args;
+  const imgs = document.querySelectorAll('#merged-auto img');
+  const waitOne = (img, k) => new Promise(res => {
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; res(); } };
+    const timer = setTimeout(finish, timeout);
+    img.addEventListener('load', () => { clearTimeout(timer); finish(); }, {once: true});
+    img.addEventListener('error', () => { clearTimeout(timer); finish(); }, {once: true});
+    const orig = img.dataset.src || img.src;
+    if (!orig) { clearTimeout(timer); finish(); return; }
+    img.removeAttribute('src');     // 先清空，确保同一个地址也会重新发起请求
+    img.src = bust
+      ? orig.split('#')[0] + (orig.includes('?') ? '&' : '?') + 'r=' + Date.now() + '-' + k
+      : orig;
+    if (img.complete && img.naturalWidth > 1) { clearTimeout(timer); finish(); }  // 命中缓存
+  });
+  return Promise.all(idxs.map(i => (imgs[i] ? waitOne(imgs[i], i) : null)))
+           .then(() => idxs.length);
+}"""
+
+
+def _failed_indexes(page, limit: int) -> list[int]:
+    """按 DOM 顺序取前 limit 张仍失败的图（complete 但宽高≤1），用于分批补图。"""
+    try:
+        got = page.evaluate(
+            """(n) => { const out = [];
+                 document.querySelectorAll('#merged-auto img').forEach((img, k) => {
+                   if (out.length < n && img.complete && img.naturalWidth <= 1) out.push(k);
+                 });
+                 return out; }""",
+            max(1, int(limit)),
+        )
+    except Exception:
+        return []
+    if not isinstance(got, (list, tuple)):
+        return []
+    return [int(v) for v in got]
+
+
+def _failed_count(page) -> int:
+    stats = _image_stats(page)
+    return stats[2] if stats else 0
+
+
+def _retry_failed_images(page, ctl: Controller, log, rounds: int = 2,
+                         budget: float = 240.0) -> int:
+    """分批把没取到的图重挂一遍，返回补完后仍然失败的张数。
+
+    为什么必须分批：一次挂几十张时站点会掐连接（实测 104 张同挂 →
+    76 张 net::ERR_HTTP2_PROTOCOL_ERROR，看起来像“图片坏了”，其实是并发被限）。
+    每批 REPAIR_BATCH 张、批内并发、批间串行之后，同一批地址 76/76 全补回。
 
     第 1 轮用**原地址**重挂：站点图带 `cache-control: max-age=31536000`，
     原地址能命中 HTTP 缓存，不必再让慢站重新出图。
     第 2 轮才加 `?r=` 破缓存——它会让每张都重新下载，非必要不用。
     """
-    remaining = 0
+    deadline = time.time() + max(0.0, budget)
     for attempt in range(1, max(1, rounds) + 1):
         if ctl.stopped:
-            return remaining
-        bust = "true" if attempt > 1 else "false"
-        try:
-            n = int(
-                page.evaluate(
-                    """(bust) => { let n = 0;
-                         document.querySelectorAll('#merged-auto img').forEach((img, k) => {
-                           if (img.complete && img.naturalWidth <= 1) {
-                             const orig = img.dataset.src || img.src;
-                             if (!orig) return;
-                             const next = bust
-                               ? orig.split('#')[0] + (orig.includes('?') ? '&' : '?') + 'r=' + Date.now() + '-' + k
-                               : orig;
-                             img.removeAttribute('src');   // 先清空，确保同一个地址也会重新发起请求
-                             img.src = next;
-                             n++;
-                           }
-                         });
-                         return n; }""",
-                    bust == "true",
-                )
-                or 0
-            )
-        except Exception:
-            return remaining
-        if not n:
-            return 0
-        how = "原地址（走缓存）" if attempt == 1 else "加时间戳（破缓存）"
-        log(f"有 {n} 张图没取到（站点掐了连接），用{how}重试第 {attempt} 轮…")
-        _wait_images(page, ctl, budget, min_width=1, label="重试 ", steady=12.0, log=log)
-        stats = _image_stats(page)
-        remaining = stats[2] if stats else 0
-        if remaining == 0:
-            log("重试后图片都补齐了")
             break
-    return remaining
+        left = _failed_count(page)
+        if not left:
+            return 0
+        bust = attempt > 1
+        how = "原地址（走缓存）" if attempt == 1 else "加时间戳（破缓存）"
+        log(f"有 {left} 张图没取到（站点掐了 HTTP/2 连接），"
+            f"用{how}分批补第 {attempt} 轮，每批 {REPAIR_BATCH} 张…")
+        stuck = 0
+        while not ctl.stopped and time.time() < deadline:
+            before = _failed_count(page)
+            idxs = _failed_indexes(page, REPAIR_BATCH)
+            if not idxs:
+                break
+            try:
+                page.evaluate(REPAIR_BATCH_JS, [idxs, bust, int(REPAIR_IMAGE_TIMEOUT * 1000)])
+            except Exception:
+                break
+            remain = _failed_count(page)
+            if remain >= before:
+                stuck += 1          # 整批一张都没回来：再挂同一批也没意义，换下一轮
+                if stuck >= 2:
+                    break
+            else:
+                stuck = 0
+            if remain:
+                log(f"补图 {left - remain}/{left}（还剩 {remain} 张）")
+        remain = _failed_count(page)
+        if not remain:
+            log(f"补图完成：{left} 张全部补齐")
+            return 0
+        if ctl.stopped or time.time() >= deadline:
+            return remain
+    return _failed_count(page)
 
 
 def _wait_budget(total: int, per_image: float = 3.0,
@@ -438,15 +489,17 @@ def _render_image_list(page, urls, source: str, ctl: Controller, log) -> bool:
     # 所以剩下的图只能在这里等，滚动不再是“边滚边下”的缓冲。
     warm = min(budget, 90.0)
     log(f"正在等图片加载（同一浏览器会话内直接引用地址，不下载到本地）："
-        f"先等最多 {int(warm)} 秒打个底；合并后不自动滚动，剩下的图会在窗口保留期间继续加载")
+        f"先等最多 {int(warm)} 秒打个底；合并后不自动滚动，剩下的图在任务结束后仍会在窗口里继续加载")
     _wait_images(page, ctl, warm, min_width=1, label=f"整组 {total} 张 · ", steady=15.0,
                  log=log)
     if ctl.stopped:
         return True
     # 先补一轮“明确失败”的（原地址走缓存，代价低）；大批仍在下载的不折腾，
     # 让它们继续跑——重挂反而会把已经在传的连接推倒重来。
+    # 预算必须按“一张一张补”估：补图是分批的，45 秒只够补二三十张。
     if (_image_stats(page) or (0, 0, 0, 0))[2]:
-        _retry_failed_images(page, ctl, log, rounds=1, budget=min(45.0, budget))
+        _retry_failed_images(page, ctl, log, rounds=2,
+                             budget=max(120.0, min(300.0, budget)))
 
     stats = _image_stats(page) or (0, 0, 0, total)
     if stats[1] and not ctl.stopped:
@@ -456,7 +509,8 @@ def _render_image_list(page, urls, source: str, ctl: Controller, log) -> bool:
             _wait_images(page, ctl, remaining, min_width=1,
                          label=f"整组 {total} 张 · ", steady=15.0, log=log)
             if (_image_stats(page) or (0, 0, 0, 0))[2] and not ctl.stopped:
-                _retry_failed_images(page, ctl, log, rounds=2, budget=min(150.0, remaining))
+                _retry_failed_images(page, ctl, log, rounds=2,
+                                     budget=max(60.0, min(240.0, remaining)))
 
     try:
         count = int(page.evaluate("() => document.images.length") or 0)
@@ -484,7 +538,7 @@ def _render_image_list(page, urls, source: str, ctl: Controller, log) -> bool:
         if final[2]:
             removed = _prune_broken_images(page)
             if removed:
-                log(f"{removed} 张确实没取到，已从页面移除；再跑一次可以让它们走缓存重下")
+                log(f"{removed} 张分批补了两轮仍没取到，已从页面移除（站点持续拒连时才会这样）")
     else:
         log("合并页已就绪；未自动滚动")
     return True
@@ -568,7 +622,7 @@ def run_merge(page, ctx, cfg: Config, ctl: Controller, log) -> None:
         pre = 0
     budget = _wait_budget(pre)
     _wait_images(page, ctl, budget, min_width=1, steady=15.0, log=log)
-    _retry_failed_images(page, ctl, log, rounds=1, budget=budget)
+    _retry_failed_images(page, ctl, log, rounds=2, budget=max(120.0, min(300.0, budget)))
     broken = _prune_broken_images(page)
     try:
         count = int(page.evaluate("() => document.images.length") or 0)
