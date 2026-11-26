@@ -3,12 +3,23 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import json
+import tempfile
 import tkinter as tk
 import app
 
-# on_close() 会把界面上的值写回 config.json，测试结束要还原，别改掉用户的设置
-_cfg_path = os.path.join(app.APP_DIR, "config.json")
-_backup = open(_cfg_path, encoding="utf-8").read() if os.path.exists(_cfg_path) else None
+# 全程不碰用户真正的 config.json：把 CONFIG_PATH 指到临时文件里，起始值也由测试自己定，
+# 这样既不会改掉用户的设置，也不依赖“用户当前的配置长什么样”（以前靠备份 + 还原，
+# 中途 assert 失败就还原不了，会把 url / 速度留在测试值上）。
+_orig_cfg_path = app.CONFIG_PATH
+_cfg_path = os.path.join(tempfile.gettempdir(), "auto_next_page_test_config.json")
+app.CONFIG_PATH = _cfg_path
+with open(_cfg_path, "w", encoding="utf-8") as fh:
+    json.dump({
+        "url": "https://www.nnao.cc/Articles/Content/3739.html", "selector": "text=下一页",
+        "pages": 21, "distance": 3000, "speed": 598, "settle": 1.5, "mode": "js",
+        "page_mode": "merge", "whole_first": True, "browser": "msedge",
+        "keep_login": False, "reset_top": True, "auto_next": True,
+    }, fh, ensure_ascii=False)
 
 root = tk.Tk()
 root.withdraw()
@@ -30,17 +41,16 @@ assert str(ui.distance_box.cget("state")) == "disabled"
 assert str(ui.sel_box.cget("state")) == "disabled"
 print("scroll mode UI OK:", cfg_scroll.page_mode)
 
-# “重新滚动”跟任务解耦：一打开就能点（窗口里有没有页面等点下去再说）
-assert str(ui.rescroll_btn.cget("state")) == "normal", "程序刚打开就该能点重新滚动"
+# “重新滚动”按钮已撤掉：滚动入口统一到“暂停 / 滚动”那一个键上（后端方法仍保留）
+assert not hasattr(ui, "rescroll_btn"), "界面上不该再有独立的“重新滚动”按钮"
 ui.q.put(("done", ("完成 · 页面留在窗口里", True)))
 ui._drain()
 root.update()
-assert str(ui.rescroll_btn.cget("state")) == "normal", "合并 / 只滚动结束后应能重新滚动"
 assert str(ui.start_btn.cget("state")) == "normal", "任务已结束，开始应立即可点"
 assert str(ui.stop_btn.cget("state")) == "disabled"
-print("rescroll button OK:", ui.status.get())
+print("no rescroll button OK:", ui.status.get())
 
-# 点“重新滚动”：排一个“只滚当前页”的任务给常驻浏览器，按钮三态跟着走
+# 后端 rescroll() 还在（只是没按钮了）：点它照样能排一个“只滚当前页”的任务
 submitted = []
 _orig_submit = app.BrowserSession.submit
 
@@ -57,16 +67,75 @@ finally:
 root.update()
 assert submitted and submitted[-1][1] is True, submitted
 assert ui._busy, "重新滚动期间算任务在跑"
-assert str(ui.rescroll_btn.cget("state")) == "disabled"
 assert str(ui.start_btn.cget("state")) == "disabled"
-assert "重新滚动" in ui.status.get(), ui.status.get()
+assert "滚动中" in ui.status.get(), ui.status.get()
 print("rescroll submits job OK:", ui.status.get())
-# 滚完：任务收尾，开始与重新滚动都恢复
+# 滚完：任务收尾，开始恢复
 ui.q.put(("done", ("已重新滚动", True)))
 ui._drain()
 root.update()
 assert str(ui.start_btn.cget("state")) == "normal"
-assert str(ui.rescroll_btn.cget("state")) == "normal"
+
+# 任务正跑着（比如合并还在下图）时点“重新滚动”：不排新任务，交给浏览器线程的旁路，
+# 由主任务 tick 的空档推进——所以下载不停，暂停 / 调速也立刻生效
+ui.ctl = app.Controller()
+ui.ctl.set_speed(900)
+ui._busy = True
+submitted.clear()
+app.BrowserSession.submit = _fake_submit
+try:
+    ui.rescroll()
+finally:
+    app.BrowserSession.submit = _orig_submit
+root.update()
+ui._drain()
+assert not submitted, f"任务跑着时不该再排一个任务：{submitted}"
+assert ui.ctl._side is not None, "应把请求交给浏览器线程的旁路"
+assert ui.ctl.speed_or(1) == 900, "旁路用的就是当前速度，调速条照旧能改"
+log_text = ui.log_text.get("1.0", "end")
+assert "不用等下载" in log_text, log_text
+# 再点一次：同一个请求还在排队/在跑，不能再叠一个
+ui.rescroll()
+ui._drain()
+assert "已经在滚了" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+ui._busy = False
+print("rescroll beside job OK")
+
+# 顺序是“先滚动、后暂停”：合并正在下图、还没在滚时按钮就是 [滚动]，
+# 点一下先把你看的那页滚起来（走旁路，不占任务队列），滚起来才变 [暂停]
+ui.ctl = app.Controller()
+ui._busy = True
+ui._job_scrolls = False               # 合并任务：主任务本身不滚
+ui._scroll_btn_text = ""
+ui._sync_scroll_btn(force=True)
+assert str(ui.pause_btn.cget("text")) == "滚动", ui.pause_btn.cget("text")
+ui.toggle_pause()
+ui._drain()
+root.update()
+assert ui.ctl.has_side_scroll(), "点[滚动]应把旁路请求交给浏览器线程"
+assert str(ui.pause_btn.cget("text")) == "暂停", ui.pause_btn.cget("text")
+print("scroll first OK")
+
+# 旁路正在滚的时候按 [暂停]：定住那页，说明里要写清下载照常
+ui.ctl.side_active = True
+ui.toggle_pause()
+ui._drain()
+root.update()
+assert not ui.ctl.running, "旁路在滚时暂停要生效"
+assert str(ui.pause_btn.cget("text")) == "滚动", ui.pause_btn.cget("text")
+assert "已暂停滚动" in ui.status.get(), ui.status.get()
+assert "下载" in ui.log_text.get("1.0", "end")
+# 再按一次：继续滚动，下载本来就没停过
+ui.toggle_pause()
+ui._drain()
+root.update()
+assert ui.ctl.running
+assert str(ui.pause_btn.cget("text")) == "暂停"
+assert "下载本来就没停过" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+print("pause during side scroll OK:", ui.status.get())
+ui.ctl.side_active = False
+ui._busy = False
+ui.ctl = None                         # 清掉旁路残留，别影响后面的用例
 
 # 调速条：滑块 ↔ 输入框双向同步，并立刻写进 Controller（运行中也能改）
 ui.speed_scale_var.set(1200)
@@ -109,12 +178,10 @@ root.update()
 assert "保留" in ui.status.get(), ui.status.get()
 assert str(ui.start_btn.cget("state")) == "normal"
 assert str(ui.stop_btn.cget("state")) == "disabled"
-assert str(ui.rescroll_btn.cget("state")) == "normal", "停止后页面还在窗口里，重新滚动不该变灰"
 # 停止后迟到的“完成”通知不能把状态栏盖掉，也不该改变按钮状态
 ui.q.put(("done", ("完成", True)))
 ui._drain()
 root.update()
-assert str(ui.rescroll_btn.cget("state")) == "normal", "停止后仍可重新滚动"
 assert "保留" in ui.status.get(), ui.status.get()
 print("stop keeps window OK:", ui.status.get())
 
@@ -189,9 +256,214 @@ root.update()
 assert ui.next_hint.get() == "", ui.next_hint.get()
 print("auto next hint OK")
 
+# 全局快捷键：右键 = 开始、空格 = 暂停 / 继续（都走同一条轮询链）
+class _FakeKey:
+    """替掉真的 GetAsyncKeyState 轮询：hit>0 就假装“刚按下这个键”。"""
+    available = True
+
+    def __init__(self):
+        self.hit = 0
+        self.polls = 0
+
+    def poll(self):
+        self.polls += 1
+        if self.hit > 0:
+            self.hit -= 1
+            return True
+        return False
+
+
+def _tick_once():
+    """手动 tick 一次（先掐掉真实那条 after 链，免得越排越多）。"""
+    if ui._keys_after is not None:
+        try:
+            root.after_cancel(ui._keys_after)
+        except Exception:
+            pass
+        ui._keys_after = None
+    ui._tick_global_keys()
+    if ui._keys_after is not None:
+        try:
+            root.after_cancel(ui._keys_after)
+        except Exception:
+            pass
+        ui._keys_after = None
+
+
+ui._right = _FakeKey()
+ui._busy = False
+ui.vars["right_click_start"].set(True)
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui._right.hit = 1
+    _tick_once()
+finally:
+    app.App._worker = _orig_worker
+assert seen, "空闲时右键应等同点“开始”"
+print("right click starts OK:", seen[-1])
+
+# 任务跑着的时候：右键不能像“开始”按钮那样把当前任务掐掉，只记一行日志
+ui._busy = True
+_orig_log, _logged = ui.log, []
+ui.log = lambda text: _logged.append(text)
+seen.clear()
+try:
+    ui._right.hit = 1
+    _tick_once()
+finally:
+    ui.log = _orig_log
+assert not seen, "任务在跑时右键不能打断当前任务"
+assert any("还在跑" in t for t in _logged), _logged
+print("right click ignored while busy OK")
+
+# 开关关掉：右键不触发，但仍在轮询（否则重新勾上时要等下一次按下才认）
+ui._busy = False
+ui.vars["right_click_start"].set(False)
+ui._right.polls = 0
+ui._right.hit = 1
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    _tick_once()
+finally:
+    app.App._worker = _orig_worker
+assert not seen, "开关关掉后右键不该开始"
+assert ui._right.polls >= 1, "开关关着也要继续轮询，保证重新勾上立刻生效"
+print("right click switch off OK (polls=%d)" % ui._right.polls)
+
+# 上一次右键还没走完（比如正弹参数错误的对话框）：重入要挡住
+ui._busy = False
+ui.vars["right_click_start"].set(True)
+ui._rc_busy = True
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui._right.hit = 1
+    _tick_once()
+finally:
+    app.App._worker = _orig_worker
+    ui._rc_busy = False
+assert not seen, "右键处理没走完时不该重入"
+print("right click reentry guard OK")
+
+# 全局空格 = 暂停 / 继续：必须和“暂停”按钮走同一条路（只停滚动，不管下载）
+ui._space = _FakeKey()
+ui._busy = True
+ui.ctl = app.Controller()
+ui._job_scrolls = True                 # 这个任务自己就在滚，所以“暂停”有东西可停
+assert ui.ctl.running
+ui.vars["space_pause"].set(True)
+ui._space.hit = 1
+_tick_once()
+assert not ui.ctl.running, "空格应该把滚动定住"
+assert str(ui.pause_btn.cget("text")) == "滚动", ui.pause_btn.cget("text")
+print("space pauses OK")
+
+ui._space.hit = 1                      # 再按一下：继续
+_tick_once()
+assert ui.ctl.running, "再按空格应该继续滚"
+assert str(ui.pause_btn.cget("text")) == "暂停", ui.pause_btn.cget("text")
+print("space resumes OK")
+
+# 没有任务在跑：安静地什么都不做（全局空格一定会在别处打字时被按到，别刷日志）
+ui._busy = False
+ui._job_scrolls = False
+_orig_log, _logged = ui.log, []
+ui.log = lambda text: _logged.append(text)
+try:
+    ui._space.hit = 1
+    _tick_once()
+finally:
+    ui.log = _orig_log
+assert not _logged, "没在跑的时候空格不该往日志里写东西: %s" % _logged
+print("space quiet when idle OK")
+
+# 空格开关关掉：不暂停，但仍在轮询
+ui._busy = True
+ui._job_scrolls = True
+ui.ctl.resume()
+ui.vars["space_pause"].set(False)
+ui._space.polls = 0
+ui._space.hit = 1
+_tick_once()
+assert ui.ctl.running, "空格开关关掉后不该暂停"
+assert ui._space.polls >= 1, "空格开关关着也要继续轮询"
+print("space switch off OK (polls=%d)" % ui._space.polls)
+
+# 全局 ← / → = 减速 / 加速一档：改的就是界面上那个速度值（滑块、小字、跑着的页面一起动）
+ui._slow_key = _FakeKey()
+ui._fast_key = _FakeKey()
+ui._busy = True
+ui._job_scrolls = True
+ui.vars["arrow_speed"].set(True)
+ui.vars["speed"].set("600")
+root.update()
+assert (app.App.VK_LEFT, app.App.VK_RIGHT) == (0x25, 0x27), "← / → 的虚拟键码"
+assert app.App.SPEED_STEP == 100, app.App.SPEED_STEP
+ui._fast_key.hit = 1
+_tick_once()
+assert ui.vars["speed"].get() == "700", ui.vars["speed"].get()
+assert "700" in ui.speed_hint.get(), ui.speed_hint.get()
+assert ui.ctl.speed_or(0) == 700, "跑着的时候要立刻下发给页面"
+print("arrow faster OK:", ui.speed_hint.get())
+
+for _ in range(3):                     # 连按三下 ←：700 -> 400
+    ui._slow_key.hit = 1
+    _tick_once()
+assert ui.vars["speed"].get() == "400", ui.vars["speed"].get()
+print("arrow slower x3 OK:", ui.vars["speed"].get())
+
+# 到底就不再降（下限和调速滑块一致）
+ui.vars["speed"].set("50")
+ui._slow_key.hit = 1
+_tick_once()
+assert ui.vars["speed"].get() == "20", ui.vars["speed"].get()
+ui._slow_key.hit = 1
+_tick_once()
+assert ui.vars["speed"].get() == "20", "已经到底了，不能继续降"
+print("arrow floor OK: 20")
+
+# 方向键开关关掉：不改速度，但仍在轮询（重新勾上后第一下不能漏）
+ui.vars["speed"].set("600")
+ui.vars["arrow_speed"].set(False)
+ui._fast_key.polls = 0
+ui._fast_key.hit = 1
+_tick_once()
+assert ui.vars["speed"].get() == "600", "开关关掉后方向键不该改速度"
+assert ui._fast_key.polls >= 1, "开关关着也要继续轮询方向键"
+print("arrow switch off OK (polls=%d)" % ui._fast_key.polls)
+ui.vars["arrow_speed"].set(True)
+ui.vars["speed"].set("598")
+
+# 空格是全局快捷键，控件自己的 <space> 绑定必须摘掉，否则一次空格会“按按钮 + 切暂停”抵销
+assert root.bind_class("TButton", "<space>") == "", "TButton 的空格绑定该摘掉"
+assert root.bind_class("TCheckbutton", "<space>") == "", "复选框的空格绑定该摘掉"
+_hits = []
+from tkinter import ttk as _ttk
+_btn = _ttk.Button(root, text="探针", command=lambda: _hits.append(1))
+_btn.pack()
+_btn.focus_set()
+root.update()
+_btn.event_generate("<space>")
+root.update()
+assert not _hits, "按钮不该再响应空格（真发一次 <space> 验证）"
+_btn.destroy()
+# 输入框照旧：空格还是要能打进去（网址 / 选择器里可能有空格）。
+# Entry 的空格走的是 <Key> 通配绑定（不是专门的 <space>），我们一个字都没动它。
+assert root.bind_class("Entry", "<Key>") != "", "输入框的按键绑定必须留着"
+assert root.bind_class("Text", "<Key>") != "", "日志框的按键绑定必须留着"
+print("space taken from buttons, Entry/Text keep theirs")
+
+ui.vars["space_pause"].set(True)
+ui._busy = False
+ui._job_scrolls = False
+
 ui._busy = False                     # 没有真任务在跑，别让 on_close 去等
 ui.on_close()
-if _backup is not None:
-    with open(_cfg_path, "w", encoding="utf-8") as fh:
-        fh.write(_backup)
+app.CONFIG_PATH = _orig_cfg_path      # 临时配置只是测试用的，不留给下一次
+try:
+    os.remove(_cfg_path)
+except OSError:
+    pass
 print("UI OK")

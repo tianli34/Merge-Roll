@@ -119,10 +119,10 @@ def _scroll_y(page) -> float:
 AUTOSCROLL_JS = r"""
 () => {
   const KEY = '__autoScroll';
-  if (window[KEY] && window[KEY].version === 3) return true;
+  if (window[KEY] && window[KEY].version === 4) return true;
   const S = window[KEY] = {
-    version: 3, running: false, paused: false, speed: 500,
-    acc: 0, last: 0, raf: 0, limit: 0, startY: 0, frames: 0
+    version: 4, running: false, paused: false, speed: 500,
+    acc: 0, last: 0, raf: 0, limit: 0, startY: 0, frames: 0, guard: false
   };
   const frame = (now) => {
     if (!S.running) { S.raf = 0; return; }
@@ -154,6 +154,22 @@ AUTOSCROLL_JS = r"""
     if (!S.running) { S.running = true; S.raf = requestAnimationFrame(frame); }
   };
   S.stop = () => { S.running = false; };
+  // 空格是“暂停 / 继续”的全局快捷键，但浏览器把空格当“向下翻一屏”：不拦的话，
+  // 按一下暂停，页面同时往下跳一屏。只在自动滚动期间（S.guard）吞掉这次 keydown，
+  // 滚完 `_smooth_stop` 会把 guard 还回 false，空格恢复成正常翻页。
+  // 输入框 / 文本域 / 可编辑区里不拦——那里空格是打字。
+  if (!window.__autoScrollSpaceGuard) {
+    window.__autoScrollSpaceGuard = true;
+    window.addEventListener('keydown', (e) => {
+      const G = window[KEY];
+      if (!G || !(G.guard || G.running)) return;
+      if (!(e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.keyCode === 32)) return;
+      const t = e.target;
+      const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+      e.preventDefault();
+    }, true);
+  }
   return true;
 }
 """
@@ -170,7 +186,9 @@ def _smooth_install(page) -> bool:
 def _smooth_start(page, speed: int, limit: int = 0) -> bool:
     try:
         page.evaluate(
-            "([s, l]) => window.__autoScroll.start(s, l)", [max(1, int(speed)), max(0, int(limit))]
+            "([s, l]) => { const S = window.__autoScroll; if (!S) return false;"
+            " S.guard = true; S.start(s, l); return true; }",
+            [max(1, int(speed)), max(0, int(limit))]
         )
         return True
     except Exception:
@@ -193,9 +211,77 @@ def _smooth_set(page, speed: int | None = None, paused: bool | None = None) -> N
 
 def _smooth_stop(page) -> None:
     try:
-        page.evaluate("() => { const S = window.__autoScroll; if (S) S.stop(); }")
+        page.evaluate("() => { const S = window.__autoScroll; if (S) { S.guard = false; S.stop(); } }")
     except Exception:
         pass
+
+
+def _space_guard(page, on: bool) -> bool:
+    """开关页面里的“空格守卫”：滚动期间把空格从浏览器手里抢过来。
+
+    浏览器自己把空格当“向下翻一屏”，而空格又是我们的暂停 / 继续——不拦的话，
+    按一下暂停，页面同时往下跳一屏，暂停的位置就丢了。守卫本身装在
+    `AUTOSCROLL_JS` 里（keydown 捕获阶段 `preventDefault`），这里只切开关：
+
+    - 自动滚动期间开（`_smooth_start` 会自动开；滚轮模式没有 `_smooth_start`，
+      由调用方显式开）；
+    - 滚完 / 停止立刻关（`_smooth_stop` 会自动关），之后空格还是正常的翻页；
+    - 输入框 / 文本域 / contenteditable 里守卫不拦——那里空格是打字。
+
+    页面里没装过滚动器（或拿不到）时返回 False，调用方可以当没这回事。
+    """
+    flag = "true" if on else "false"
+    try:
+        return bool(page.evaluate(
+            "() => { const S = window.__autoScroll; if (!S) return false;"
+            " S.guard = " + flag + "; return true; }"
+        ))
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# 右键菜单：右键已经被工具拿去当“开始”了，浏览器再弹菜单只会挡路
+#
+# 和空格守卫同一套路子——拦在页面里（`contextmenu` 捕获阶段 preventDefault），
+# 不挂系统钩子。这样：
+#   - 只影响工具控制的这个浏览器，别的程序右键菜单照旧；
+#   - 输入框 / 文本域 / 可编辑区里**不拦**，那里右键是“粘贴”；
+#   - 浏览器自己的 chrome（标签栏、地址栏、工具栏）拦不到，那是浏览器 UI，
+#     不是页面，得挂系统钩子才能拦，不做。
+# --------------------------------------------------------------------------- #
+CTX_MENU_BODY = r"""
+  if (window.__wbNoCtxMenu) return true;
+  window.__wbNoCtxMenu = true;
+  window.addEventListener('contextmenu', (e) => {
+    const t = e.target;
+    const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (t && t.isContentEditable)) return;
+    e.preventDefault();
+  }, true);
+  return true;
+"""
+
+
+def _mute_context_menu(page) -> bool:
+    """当前这份文档里屏蔽右键菜单（重复调用无害）。"""
+    try:
+        return bool(page.evaluate("() => {" + CTX_MENU_BODY + "}"))
+    except Exception:
+        return False
+
+
+def _install_ctx_menu(page) -> bool:
+    """给这一页装上右键菜单守卫：现在的文档一份，以后每次跳转 / 新文档再来一份。
+
+    只装当前文档是不够的：图集站点点“下一页”、URL 递增模式都会换文档，
+    监听器会随旧文档一起消失；`page.add_init_script` 让每个新文档都自动装上。
+    """
+    try:
+        page.add_init_script("(() => {" + CTX_MENU_BODY + "})()")
+    except Exception:
+        pass
+    return _mute_context_menu(page)
 
 
 def _smooth_frames(page) -> int:
@@ -452,14 +538,20 @@ def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float 
     # 合并页强制用脚本滚动：滚轮按次落地、一阶一阶跳（实测 75% 的帧是静止的），
     # 在长图上看起来就像图片在抖；而合并页是本地文档，rAF 逐帧推进一定可用。
     merged = _is_merged_page(page)
-    if (merged or _use_smooth(cfg)) and _smooth_install(page):
-        if merged and not _use_smooth(cfg):
-            log("合并页改用“脚本滚动”逐帧推进（滚轮模式会一阶一阶跳，看着像图片在抖）")
-        _scroll_through_js(page, cfg, ctl, log, max_minutes, follow_pending,
-                           pending_budget, no_progress)
-    else:
-        _scroll_through_wheel(page, cfg, ctl, log, max_minutes, follow_pending,
-                              pending_budget, no_progress)
+    installed = _smooth_install(page)          # 顺带装上“空格守卫”（滚轮模式只用到它）
+    _space_guard(page, True)
+    try:
+        if (merged or _use_smooth(cfg)) and installed:
+            if merged and not _use_smooth(cfg):
+                log("合并页改用“脚本滚动”逐帧推进（滚轮模式会一阶一阶跳，看着像图片在抖）")
+            _scroll_through_js(page, cfg, ctl, log, max_minutes, follow_pending,
+                               pending_budget, no_progress)
+        else:
+            _scroll_through_wheel(page, cfg, ctl, log, max_minutes, follow_pending,
+                                  pending_budget, no_progress)
+    finally:
+        # 滚完 / 停止后把空格还给浏览器：之后按空格还是正常的翻页
+        _space_guard(page, False)
 
 
 def _bottom_gap(page):

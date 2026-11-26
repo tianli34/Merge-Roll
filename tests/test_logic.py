@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import sys
 import threading
 import time
@@ -64,6 +65,13 @@ class FakePage:
         self.closed = False
         self.visible = "visible"      # document.visibilityState
         self.focused = False          # document.hasFocus()
+        # 页面内滚动器（__autoScroll）：记下“暂停/速度/停止/空格守卫”最近一次被下发成什么
+        self.smooth_paused = None
+        self.smooth_speed = None
+        self.smooth_stopped = False
+        self.smooth_guard = None      # 空格守卫开着没有（滚动期间吞掉浏览器的“向下翻一屏”）
+        self.ctx_menu_muted = False   # 页面里的右键菜单守卫生效了没有
+        self.init_scripts = []        # page.add_init_script 装过什么
 
     @property
     def url(self):
@@ -72,6 +80,10 @@ class FakePage:
     @property
     def viewport_size(self):
         return {"width": 1280, "height": 860}
+
+    def add_init_script(self, script):
+        """Playwright 的“每个新文档都跑一遍”：假页面只记下装过什么。"""
+        self.init_scripts.append(script)
 
     def goto(self, url, wait_until=None, timeout=None):
         self.ctx.gotos.append(url)
@@ -85,6 +97,10 @@ class FakePage:
         return types.SimpleNamespace(status=200)
 
     def evaluate(self, script, arg=None):
+        # 右键菜单守卫：记下这份文档里到底装上了没有
+        if "__wbNoCtxMenu" in script:
+            self.ctx_menu_muted = True
+            return True
         # “重新滚动”挑当前标签页：可见性 / 焦点
         if "visibilityState" in script:
             return [self.visible, self.focused]
@@ -98,6 +114,17 @@ class FakePage:
         # 平滑滚动器（页面内 rAF）：假页面没法真跑 rAF，直接把“应走的位移”一次落地，
         # 这样断言距离、到底判定和真实环境一致。
         if "__autoScroll" in script:
+            # 记下“暂停 / 调速 / 停止 / 空格守卫”的下发结果：旁路滚动要靠这些断言
+            if "S.paused" in script:
+                self.smooth_paused = "S.paused = true" in script
+            hit = re.search(r"S\.speed = (\d+)", script)
+            if hit:
+                self.smooth_speed = int(hit.group(1))
+            if "S.guard = " in script:
+                self.smooth_guard = "S.guard = true" in script
+            if "S.stop()" in script:
+                self.smooth_stopped = True
+                self.smooth_guard = False        # 真页面里 stop 是连着 guard=false 一起发的
             if "start(s, l)" in script and isinstance(arg, (list, tuple)):
                 limit = int(arg[1] or 0)
                 start = self._y
@@ -105,6 +132,8 @@ class FakePage:
                 moved = max(0, goal - start)
                 self._y = start + moved
                 self.ctx.scrolled[self.idx] = self.ctx.scrolled.get(self.idx, 0) + moved
+                self.smooth_stopped = False
+                self.smooth_guard = True
             return True
         if "naturalWidth" in script:
             total = len(self.ctx.whole_urls) if self.ctx.whole_urls else 4
@@ -326,6 +355,32 @@ def case_pause():
     assert ctx.scrolled.get(1) == 1000, ctx.scrolled
     assert elapsed > 1.0, f"暂停期间未真正等待，耗时 {elapsed:.2f}s"
     print(f"case_pause OK 耗时 {elapsed:.2f}s scrolled={ctx.scrolled}")
+
+
+def case_pause_scroll_only():
+    """暂停只管滚动：它不拦 ctl.sleep（下载 / 补图照常走完），但滚动那侧照样看到“已暂停”。
+
+    以前 ctl.sleep() 会在暂停期间一直阻塞，按一下暂停连图都停了；那条行为已经去掉，
+    这里把它钉住：谁要是再往 sleep() 里加暂停判断，这个用例会立刻挂掉。
+    """
+    ctl = app.Controller()
+    ctl.pause()
+    assert ctl.running is False, "暂停后 running 应为 False（滚动循环靠它停）"
+
+    ticks = []
+    ctl.pump = lambda: ticks.append(1)   # 旁路泵：暂停期间也得继续被调，否则“继续”下发不出去
+    start = time.time()
+    ok = ctl.sleep(0.4)
+    took = time.time() - start
+    assert ok is True
+    assert 0.35 <= took < 1.0, f"暂停期间 ctl.sleep 应照常等满，实际 {took:.2f}s"
+    assert ctl.stopped is False
+    assert ticks, "暂停期间也要跑泵，不然“继续”要等到下一次 tick 才生效"
+
+    ctl.resume()
+    assert ctl.running is True
+    assert ctl.sleep(0.1) is True
+    print(f"case_pause_scroll_only OK 暂停期间 sleep 照常 {took:.2f}s，泵调用 {len(ticks)} 次")
 
 
 def case_url_helpers():
@@ -603,6 +658,149 @@ def case_rescroll_no_window():
     print("case_rescroll_no_window OK:", msg)
 
 
+def case_side_scroll():
+    """任务跑着的时候点“重新滚动”：借任务 tick 的空档滚另一个标签页。
+
+    重点：不新开线程、不碰下载那页；暂停 / 调速在 0.15 秒内下发到页面里的滚动器。
+    """
+    ctx = FakeContext(page_height=6000)
+    install_fake(ctx)
+    job_page = ctx.pages[0]                 # 正被“合并”占用的那页
+    job_page.visible = "hidden"
+    front = ctx.new_page()                  # 用户正在看的那页
+    front.idx = 2
+    front.focused = True
+    front.visible = "visible"
+
+    logs = []
+    ctl = app.Controller()
+    cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0,
+                     page_mode="merge", keep_login=True)
+    side = app.SideScroller(ctx, cfg, ctl, logs.append, job_page=job_page)
+    side.min_gap = 0.01
+    side.at_bottom_secs = 0.2
+    ctl.pump = side.pump
+
+    # 没点之前，泵什么都不做（绝不能自己去滚）
+    side.pump()
+    assert side.state == "idle" and not logs, logs
+
+    assert ctl.request_side_scroll(cfg) is True
+    assert ctl.request_side_scroll(cfg) is False, "一次只接一个请求，别叠着滚"
+    for _ in range(400):
+        ctl.pump()
+        if side.state == "done":
+            break
+        time.sleep(0.01)
+
+    assert side.state == "done", side.state
+    assert front.smooth_stopped, "滚完要停掉页面里的 rAF，不能一直转"
+    assert front.smooth_guard is False, "滚完要把空格还给浏览器（不然在这页永远翻不了页）"
+    assert ctx.scrolled.get(2, 0) >= 6000 - 860, f"前台那页该被滚到底：{ctx.scrolled}"
+    assert ctx.scrolled.get(1, 0) == 0, f"下载那页一点都不能动：{ctx.scrolled}"
+    assert any("旁路滚动" in line for line in logs), logs
+    print(f"case_side_scroll OK 滚动 {ctx.scrolled}")
+
+    # ---- 暂停 / 调速要“立刻”生效（不用等任务跑完）----
+    ctx2 = FakeContext(page_height=600000)   # 够长：一直停在“还没到底”的状态
+    install_fake(ctx2)
+    busy = ctx2.pages[0]
+    busy.visible = "hidden"
+    watch = ctx2.new_page()
+    watch.idx = 2
+    watch.focused = True
+    watch.visible = "visible"
+
+    ctl2 = app.Controller()
+    ctl2.set_speed(800)
+    side2 = app.SideScroller(ctx2, cfg, ctl2, lambda *_: None, job_page=busy)
+    side2.min_gap = 0.01
+    side2.at_bottom_secs = 999
+    ctl2.pump = side2.pump
+    ctl2.request_side_scroll(cfg)
+
+    for _ in range(200):
+        ctl2.pump()
+        if side2.state == "running":
+            break
+        time.sleep(0.01)
+    assert side2.state == "running", side2.state
+
+    ctl2.pause()
+    time.sleep(0.02)
+    ctl2.pump()
+    assert watch.smooth_paused is True, "暂停要立刻下发到页面"
+    assert watch.smooth_guard is True, "暂停了但还在滚这套流程里，空格守卫不能掉"
+    ctl2.resume()
+    time.sleep(0.02)
+    ctl2.pump()
+    assert watch.smooth_paused is False, "继续要立刻下发到页面"
+
+    ctl2.set_speed(1234)
+    time.sleep(0.02)
+    ctl2.pump()
+    assert watch.smooth_speed == 1234, f"调速要立刻下发：{watch.smooth_speed}"
+
+    ctl2.stop()
+    time.sleep(0.02)
+    ctl2.pump()
+    assert side2.state == "done" and watch.smooth_stopped, "停止要把它一起停住"
+    print("case_side_scroll 实时暂停/调速 OK")
+
+
+def case_side_scroll_guard():
+    """旁路不去抢任务自己那页：两条指令对同一个 scrollY，页面会乱跳。"""
+    ctx = FakeContext(page_height=3000)
+    install_fake(ctx)
+    only = ctx.pages[0]
+    logs = []
+    ctl = app.Controller()
+    cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0)
+    side = app.SideScroller(ctx, cfg, ctl, logs.append, job_page=only)
+    side.min_gap = 0.0
+
+    ctl.request_side_scroll(cfg)
+    side.pump()
+    assert side.state == "done", side.state
+    assert ctx.scrolled.get(1, 0) == 0, f"任务自己那页不能被旁路动：{ctx.scrolled}"
+    assert any("正被任务" in line for line in logs), logs
+    print("case_side_scroll_guard OK:", logs[-1])
+
+
+def case_side_scroll_drain():
+    """主任务收尾时旁路还没滚完：任务等它滚完才结束（这样暂停 / 调速还管用）。"""
+    ctx = FakeContext(page_height=6000)
+    install_fake(ctx)
+    job_page = ctx.pages[0]
+    job_page.visible = "hidden"
+    front = ctx.new_page()
+    front.idx = 2
+    front.focused = True
+    front.visible = "visible"
+
+    cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0,
+                     page_mode="scroll", keep_login=True)
+    ctl = app.Controller()
+    logs = []
+    orig = app._run_job_body
+
+    def fake_body(ctx_, page, cfg_, log_, ctl_, headless_):
+        # 任务自己干完了，但“重新滚动”刚排上：收尾时不能把这页丢下不管
+        ctl_.request_side_scroll(cfg_)
+        return page
+
+    app._run_job_body = fake_body
+    try:
+        app._run_job_on_page(ctx, job_page, cfg, logs.append, ctl)
+    finally:
+        app._run_job_body = orig
+
+    assert ctx.scrolled.get(2, 0) >= 6000 - 860, f"收尾前该把旁路那页滚完：{ctx.scrolled}"
+    assert ctl.pump is None, "任务结束后要把泵摘掉"
+    assert any("收尾" in line for line in logs), logs
+    print(f"case_side_scroll_drain OK 滚动 {ctx.scrolled}")
+
+
 def case_live_speed():
     """运行中改速度：Controller 里的值立刻生效，非法值被忽略。"""
     ctl = app.Controller()
@@ -675,6 +873,191 @@ def case_bump_number():
     print("case_bump_number OK")
 
 
+def case_right_click():
+    """全局右键：只认“刚按下”那一下，按住不放 / 连点都不重复触发。"""
+    class FakeUser32:
+        val = 0
+
+        def GetAsyncKeyState(self, vk):
+            assert vk == app.RightClickWatcher.VK_RBUTTON
+            return self.val
+
+    w = app.RightClickWatcher()
+    w._user32 = FakeUser32()
+    user32 = w._user32
+
+    assert not w.poll(), "没按右键不该触发"
+    user32.val = 0x8000
+    assert w.poll(), "刚按下要触发"
+    assert not w.poll(), "一直按着不放不能重复触发"
+    user32.val = 0
+    assert not w.poll(), "松手本身不算"
+    user32.val = 0x8000
+    assert not w.poll(), "防抖期内再按不触发（%s 秒）" % app.RightClickWatcher.GAP
+    w._last -= app.RightClickWatcher.GAP + 0.01      # 假装过了防抖期
+    user32.val = 0
+    w.poll()
+    user32.val = 0x8000
+    assert w.poll(), "过了防抖期再按要能触发"
+
+    # 非 Windows / 拿不到 user32：功能自己关掉，poll 永远 False，不能抛
+    w2 = app.RightClickWatcher()
+    w2._user32 = None
+    assert w2.available is False
+    assert w2.poll() is False
+    print("case_right_click OK")
+
+
+def case_space_key():
+    """空格监视器：盯的是 VK_SPACE，防抖比右键短，且和右键各管各的。"""
+    class FakeUser32:
+        val = 0
+        asked = []
+
+        def GetAsyncKeyState(self, vk):
+            FakeUser32.asked.append(vk)
+            return FakeUser32.val
+
+    assert app.SpaceWatcher.VK_SPACE == 0x20
+    assert app.SpaceWatcher.GAP < app.RightClickWatcher.GAP, \
+        "暂停 / 继续是连按两下，防抖要比右键短"
+
+    w = app.SpaceWatcher()
+    w._user32 = FakeUser32()
+    FakeUser32.val = 0x8000
+    assert w.poll(), "空格刚按下要触发"
+    assert 0x20 in FakeUser32.asked, "问的必须是 VK_SPACE"
+    assert not w.poll(), "按住不放不能重复触发"
+
+    # 两个键各管各的：右键那一路的边沿状态不该影响空格
+    space2, right = app.SpaceWatcher(), app.RightClickWatcher()
+    space2._user32 = right._user32 = FakeUser32()
+    FakeUser32.val = 0x8000
+    assert right.poll(), "右键先触发一次"
+    assert space2.poll(), "右键按着，空格自己的第一次按下照样算"
+    print("case_space_key OK")
+
+
+def case_arrow_key():
+    """方向键：← / → 各一个 KeyWatcher，按住不放只算一下（不会靠键盘重复变成连发）。"""
+    assert (app.App.VK_LEFT, app.App.VK_RIGHT) == (0x25, 0x27), "← / → 的虚拟键码"
+    assert app.App.ARROW_GAP < app.SpaceWatcher.GAP, \
+        "← → 是连按跳档，防抖必须比空格还短"
+
+    class FakeUser32:
+        val = 0
+
+        def GetAsyncKeyState(self, vk):
+            return FakeUser32.val
+
+    slow = app.KeyWatcher(app.App.VK_LEFT, app.App.ARROW_GAP)
+    fast = app.KeyWatcher(app.App.VK_RIGHT, app.App.ARROW_GAP)
+    slow._user32 = fast._user32 = FakeUser32()
+
+    FakeUser32.val = 0x8000
+    assert slow.poll(), "← 按下要算一下"
+    assert fast.poll(), "同一个物理状态不影响 → 自己的第一次按下"
+    assert not slow.poll(), "按住不放只算一次"
+    assert not fast.poll(), "按住不放只算一次"
+    print("case_arrow_key OK")
+
+
+def case_space_guard():
+    """空格守卫：滚动期间把空格从浏览器手里抢过来（不然一暂停就往下跳一屏）。
+
+    三条硬要求：
+    - 开滚时开守卫，滚完 / 停止立刻撤（之后空格还是正常的翻页）；
+    - 暂停 / 调速那两次下发**不能**顺手把守卫撤掉——一暂停空格又变翻页就白做了；
+    - 滚轮模式没有 rAF 滚动器，守卫得由 `_scroll_distance_wheel` 自己装、自己撤。
+    """
+    ctx = FakeContext(page_height=6000)
+    install_fake(ctx)
+    page = ctx.pages[0]
+
+    assert app._smooth_install(page) is True
+    assert app._space_guard(page, True) is True and page.smooth_guard is True
+    app._smooth_set(page, paused=True)
+    assert page.smooth_guard is True, "暂停时守卫不能掉（掉了一按空格又翻一屏）"
+    app._smooth_set(page, paused=False, speed=900)
+    assert page.smooth_guard is True, "调速也不能把守卫带掉"
+    app._smooth_stop(page)
+    assert page.smooth_guard is False, "滚完要把空格还给浏览器"
+    print("case_space_guard 开关 OK")
+
+    # 滚轮版：页面里原本没有 __autoScroll，靠 _scroll_distance_wheel 现装现撤
+    ctx2 = FakeContext(page_height=60000)
+    install_fake(ctx2)
+    p2 = ctx2.pages[0]
+    seen = []
+    orig = p2.evaluate
+
+    def spy(script, arg=None):
+        out = orig(script, arg)
+        if "S.guard = " in script:
+            seen.append(p2.smooth_guard)
+        return out
+
+    p2.evaluate = spy
+    cfg = app.Config(url="https://fake.local/1.html", speed=20000, distance=120, settle=0)
+    app._scroll_distance_wheel(p2, cfg, app.Controller(), 120)
+    assert seen and seen[0] is True, f"开滚前要装守卫：{seen}"
+    assert seen[-1] is False, f"滚完要撤守卫：{seen}"
+    print("case_space_guard 滚轮路径 OK", seen)
+
+    # 页面里装不上（站点限制 / 页面在跳转）时不能抛异常，只当作没这回事
+    class Dead:
+        def evaluate(self, *a, **k):
+            raise RuntimeError("boom")
+
+    assert app._space_guard(Dead(), True) is False
+    print("case_space_guard 装不上也不炸 OK")
+
+
+def case_ctx_menu():
+    """右键已经是“开始”了，浏览器自己的右键菜单不能再弹出来挡路。
+
+    只在勾着“右键即开始”时装；装的时候要**同时**给当前文档和以后的新文档装
+    （点“下一页”、URL 递增都会换文档，监听器会随旧文档消失）。
+    """
+    ctx = FakeContext()
+    install_fake(ctx)
+    log = []
+    cfg = app.Config(url="https://fake.local/1.html", pages=2, distance=120, speed=8000,
+                     settle=0, keep_login=True)
+    assert cfg.right_click_start is True, "默认就勾着“右键即开始”"
+    app.run_job(cfg, log.append, app.Controller(), headless=True)
+
+    pages = [p for p in ctx.pages if p.idx in (1, 2)]
+    assert pages, "至少打开过一页"
+    for page in pages:
+        assert page.ctx_menu_muted, f"第 {page.idx} 页没装上右键菜单守卫"
+        assert any("__wbNoCtxMenu" in s for s in page.init_scripts), \
+            f"第 {page.idx} 页没装 init script（换文档后守卫会丢）"
+    print(f"case_ctx_menu 装上了 {len(pages)} 页")
+
+    # 关掉“右键即开始”：右键不再是快捷键，菜单该照常弹
+    ctx2 = FakeContext()
+    install_fake(ctx2)
+    cfg2 = app.Config(url="https://fake.local/1.html", pages=1, distance=120, speed=8000,
+                      settle=0, keep_login=True, right_click_start=False)
+    app.run_job(cfg2, lambda *_: None, app.Controller(), headless=True)
+    for page in ctx2.pages:
+        assert not page.ctx_menu_muted, "没勾“右键即开始”就不该屏蔽菜单"
+        assert not page.init_scripts, "也不该装 init script"
+    print("case_ctx_menu 开关关掉就不拦 OK")
+
+    # 页面拿不到（已关掉 / 在跳转）时不能抛异常
+    class Dead:
+        def evaluate(self, *a, **k):
+            raise RuntimeError("boom")
+
+        def add_init_script(self, *a, **k):
+            raise RuntimeError("boom")
+
+    assert app._mute_context_menu(Dead()) is False
+    print("case_ctx_menu 拿不到页面也不炸 OK")
+
+
 if __name__ == "__main__":
     case_basic()
     case_new_tab()
@@ -682,6 +1065,7 @@ if __name__ == "__main__":
     case_stop()
     case_stop_keeps_window()
     case_pause()
+    case_pause_scroll_only()
     case_url_helpers()
     case_bump_number()
     case_url_mode()
@@ -696,7 +1080,15 @@ if __name__ == "__main__":
     case_rescroll_front_tab()
     case_rescroll_without_job()
     case_rescroll_no_window()
+    case_side_scroll()
+    case_side_scroll_guard()
+    case_side_scroll_drain()
     case_mode_labels()
     case_keep_tabs()
     case_live_speed()
+    case_right_click()
+    case_space_key()
+    case_space_guard()
+    case_ctx_menu()
+    case_arrow_key()
     print("\n全部逻辑用例通过")

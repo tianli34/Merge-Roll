@@ -24,8 +24,11 @@ from urllib.request import urlopen
 
 import merge
 from browser_core import (
+    _bottom_gap,
     _click_next,
     _goto,
+    _install_ctx_menu,
+    _mute_context_menu,
     _scroll_through,
     _scroll_y,
     _set_bar,
@@ -33,6 +36,7 @@ from browser_core import (
     _smooth_set,
     _smooth_start,
     _smooth_stop,
+    _space_guard,
     _to_top,
     _use_smooth,
     _viewport_center,
@@ -114,6 +118,9 @@ class Config:
     keep_login: bool = True
     reset_top: bool = True
     auto_next: bool = False      # 勾上后点“开始”先把网址里的文章编号 +1 再打开，即每次开始就是下一篇
+    right_click_start: bool = True   # 全局鼠标右键 = 点“开始”
+    space_pause: bool = True         # 全局空格 = 暂停 / 继续滚动
+    arrow_speed: bool = True         # 全局 ← / → = 减速 / 加速一档（在浏览器里按也算，见 RightClickWatcher）
 
 
 def load_config() -> Config:
@@ -144,30 +151,45 @@ def save_config(cfg: Config) -> None:
 # 运行控制：暂停 / 继续 / 停止
 # --------------------------------------------------------------------------- #
 class Controller:
+    """跑一个任务时的遥控器：暂停 / 继续 / 停止 / 实时速度。
+
+    注意“暂停”的语义：**只管滚动，不管下载**。按下它只把正在滚的那一页定住，
+    抓页面、补图、重挂失败的图照常继续；要停下载请点“停止”。所以这里的暂停标志
+    只被滚动循环读（`running`），`sleep()` 一概不看它。
+    """
+
     def __init__(self) -> None:
-        self._run = threading.Event()
-        self._run.set()
+        self._scroll = threading.Event()   # 滚动放行；clear = 暂停滚动
+        self._scroll.set()
         self._stop = threading.Event()
         self._close = threading.Event()  # 让常驻会话放行（关程序 / 再点“开始”时置位；不关浏览器）
         self._done = threading.Event()   # 任务流程已跑完（浏览器窗口还在），UI 用它判断能否开下一个任务
         self._speed = 0                  # 0 = 未设置，用 cfg.speed；运行中 UI 会实时写入
         self._speed_lock = threading.Lock()
+        # 旁路滚动：任务跑着的时候，顺手把“你看的那页”也滚一遍（见 SideScroller）。
+        # pump 由浏览器线程挂上去，sleep() 的每个空档都会调它一次；side 是界面线程
+        # 放进来的一次请求（纯数据，绝不带 Page 对象）。
+        self.pump = None
+        self._side = None
+        self._side_lock = threading.Lock()
+        self.side_active = False       # 旁路滚动正在跑（只用来把日志说清楚）
 
     def pause(self) -> None:
-        self._run.clear()
+        """只暂停滚动：页面里那条滚动定住，下载队列一点没动。"""
+        self._scroll.clear()
 
     def resume(self) -> None:
-        self._run.set()
+        self._scroll.set()
 
     def stop(self) -> None:
         """停止任务，但浏览器窗口保留。"""
         self._stop.set()
-        self._run.set()          # 暂停状态下也要放行，滚动循环才能退出
+        self._scroll.set()       # 暂停状态下也要放行，滚动循环才能退出
 
     def request_close(self) -> None:
         """停止任务，让等着的收尾逻辑放行（关闭程序 / 再点“开始”时用）。"""
         self._stop.set()
-        self._run.set()
+        self._scroll.set()
         self._close.set()
 
     def wait_close(self) -> None:
@@ -185,7 +207,8 @@ class Controller:
 
     @property
     def running(self) -> bool:
-        return self._run.is_set()
+        """滚动是否放行（False = 已暂停滚动）。下载侧不读这个。"""
+        return self._scroll.is_set()
 
     @property
     def stopped(self) -> bool:
@@ -213,18 +236,139 @@ class Controller:
         return int(value) if value > 0 else max(1, int(default))
 
     def sleep(self, seconds: float) -> bool:
-        """可被暂停 / 停止打断的等待。返回 False 表示应当停止。"""
+        """只被“停止”打断的等待。返回 False 表示应当停止。
+
+        **暂停不在这里拦**：暂停只管滚动，补图 / 抓页面 / 等图这些等待必须照常走完。
+        如果这里看暂停标志，按一下“暂停”连图都不下了——那等于把暂停偷偷变成了全停。
+
+        每个空档都会调一次 `pump`：任务跑着的时候，“你看的那页”的旁路滚动就是
+        借这些空档往前走的（合并下载每 0.4 秒才 tick 一次，中间本来就是空转）。
+        """
         end = time.time() + max(0.0, seconds)
         while True:
             if self._stop.is_set():
                 return False
-            if self._run.is_set():
-                remain = end - time.time()
-                if remain <= 0:
-                    return True
-                time.sleep(min(0.03, remain))
-            else:
-                self._run.wait(0.1)
+            self._pump()
+            remain = end - time.time()
+            if remain <= 0:
+                return True
+            time.sleep(min(0.03, remain))
+
+    def _pump(self) -> None:
+        """跑一次旁路滚动的泵。旁路出问题绝不能拖垮主任务，所以异常全吞掉。"""
+        fn = self.pump
+        if fn is None:
+            return
+        try:
+            fn()
+        except Exception:                          # noqa: BLE001
+            pass
+
+    # ---- 旁路滚动：任务跑着也能滚“你看的那页”（界面线程请求，浏览器线程执行）---- #
+    def request_side_scroll(self, cfg) -> bool:
+        """界面线程：请在任务空隙里把“你看的那页”也滚一遍。已有请求在排队则返回 False。"""
+        with self._side_lock:
+            if self._side is not None:
+                return False
+            self._side = cfg
+            return True
+
+    def take_side_scroll(self):
+        """浏览器线程：取走这次请求（取一次就清掉，不会重复滚）。"""
+        with self._side_lock:
+            cfg, self._side = self._side, None
+        return cfg
+
+    def has_side_scroll(self) -> bool:
+        """有没有还没开滚的旁路请求（收尾时要连它一起等）。"""
+        with self._side_lock:
+            return self._side is not None
+
+
+# --------------------------------------------------------------------------- #
+# 全局按键（右键 = 开始 / 空格 = 暂停继续）
+# --------------------------------------------------------------------------- #
+class KeyWatcher:
+    """盯着“某一个键刚按下的那一瞬间”，在程序窗口外面也管用。
+
+    用 `GetAsyncKeyState` 轮询，不装 pynput、也不挂系统钩子：
+
+    - 零依赖，只碰 user32 里一个只读函数，不会被杀软当键盘/鼠标钩子；
+    - **不拦事件**：浏览器自己的右键菜单照弹、输入框照样收到空格，只是同时
+      也算按了一下我们的键（这是“全局”躲不掉的代价，所以界面上给了开关）；
+    - 全在 Tk 主线程的 after 里轮询，不跨线程碰控件，也就不需要队列和锁。
+
+    轮询 25 次/秒就够：人手按键的间隔远大于 40ms；按住不放靠边沿检测挡，
+    连点靠 `gap` 挡（系统自带的按住重复也不会重复触发，因为读的是物理状态）。
+    """
+
+    def __init__(self, vk: int, gap: float = 0.45) -> None:
+        self.vk = vk
+        self.gap = gap
+        self._user32 = None
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                u32 = ctypes.WinDLL("user32", use_last_error=True)
+                u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+                u32.GetAsyncKeyState.restype = ctypes.c_short
+                self._user32 = u32
+            except Exception:                  # noqa: BLE001 —— 非 Windows / 被限制：功能自动关闭
+                self._user32 = None
+        self._down = False     # 上一次轮询时是不是按着（用来做“刚按下”的边沿检测）
+        self._last = 0.0
+
+    @property
+    def available(self) -> bool:
+        return self._user32 is not None
+
+    def _is_down(self) -> bool:
+        # 0x8000 = 此刻按着。只用这一位：0x0001（上次查过之后按过）会被别的程序吃掉，不可靠。
+        return bool(self._user32.GetAsyncKeyState(self.vk) & 0x8000)
+
+    def poll(self) -> bool:
+        """轮询一次：返回 True 表示“刚刚按下这个键”。"""
+        if self._user32 is None:
+            return False
+        try:
+            down = self._is_down()
+        except Exception:                      # noqa: BLE001
+            return False
+        rising = down and not self._down
+        self._down = down                      # 一直按着不放不会重复触发
+        if not rising:
+            return False
+        now = time.monotonic()
+        if now - self._last < self.gap:
+            return False
+        self._last = now
+        return True
+
+
+class RightClickWatcher(KeyWatcher):
+    """鼠标右键 = 点一下“开始”。"""
+
+    VK_RBUTTON = 0x02
+    GAP = 0.45            # 秒：挡连点 / 右键拖拽
+
+    def __init__(self) -> None:
+        super().__init__(self.VK_RBUTTON, self.GAP)
+
+
+class SpaceWatcher(KeyWatcher):
+    """空格 = 暂停 / 继续滚动。
+
+    `gap` 只当“瞬时抖动”用，给得很短：暂停 / 继续本来就是连着按两下的动作，
+    0.25 秒实测会把第二下吃掉（按完暂停紧接着按继续，间隔常只有 0.2 秒）。
+    按住不放由边沿检测挡（读的是物理键状态，系统按键重复也骗不过去），不靠 gap。
+    """
+
+    VK_SPACE = 0x20
+    GAP = 0.12
+
+    def __init__(self) -> None:
+        super().__init__(self.VK_SPACE, self.GAP)
 
 
 # --------------------------------------------------------------------------- #
@@ -708,7 +852,7 @@ def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
     if bar:
         _set_bar(page, bar)          # 恢复合并页左下角的“已合并 N 页 · M 张图”
     if not ctl.stopped:
-        log("已重新滚到底：想再看一遍就再点“重新滚动”")
+        log("已重新滚到底")
 
 
 def _page_height(page) -> int:
@@ -720,6 +864,7 @@ def _page_height(page) -> int:
 
 def _process_page(page, cfg: Config, ctl: Controller, log, n: int, total: int) -> None:
     log(f"—— 第 {n}/{total} 页，滚动 {cfg.distance}px（{cfg.speed}px/s）——")
+    _mute_menu(page, cfg)        # 翻页 / 新标签页打开的这份文档也要装上
     if cfg.reset_top:
         _to_top(page)
         ctl.sleep(0.15)
@@ -793,31 +938,218 @@ def _scroll_distance_wheel(page, cfg: Config, ctl: Controller, distance: int) ->
     acc = 0.0
     last = time.monotonic()
 
-    while done < distance:
-        if ctl.stopped:
-            return
-        if not ctl.running:
-            ctl.sleep(tick)
-            last = time.monotonic()
-            acc = 0.0
-            continue
+    # 滚轮模式下页面里没有 rAF 滚动器，但“空格守卫”还是要装：否则按空格暂停时
+    # 浏览器自己也会把页面往下翻一屏（见 browser_core._space_guard）
+    _smooth_install(page)
+    _space_guard(page, True)
+    try:
+        while done < distance:
+            if ctl.stopped:
+                return
+            if not ctl.running:
+                ctl.sleep(tick)
+                last = time.monotonic()
+                acc = 0.0
+                continue
 
-        speed = ctl.speed_or(cfg.speed)
-        now = time.monotonic()
-        acc += speed * max(0.0, min(0.25, now - last))
-        last = now
-        delta = min(int(acc), distance - done)
-        if delta <= 0:
-            ctl.sleep(0.01)
-            continue
-        acc -= delta
-        try:
-            page.mouse.wheel(0, delta)
-        except Exception:
-            return                       # 页面正在跳转时可能失败，交给外层判断
-        done += delta
-        if not ctl.sleep(tick):
+            speed = ctl.speed_or(cfg.speed)
+            now = time.monotonic()
+            acc += speed * max(0.0, min(0.25, now - last))
+            last = now
+            delta = min(int(acc), distance - done)
+            if delta <= 0:
+                ctl.sleep(0.01)
+                continue
+            acc -= delta
+            try:
+                page.mouse.wheel(0, delta)
+            except Exception:
+                return                   # 页面正在跳转时可能失败，交给外层判断
+            done += delta
+            if not ctl.sleep(tick):
+                return
+    finally:
+        _space_guard(page, False)        # 滚完把空格还给浏览器
+
+
+# --------------------------------------------------------------------------- #
+# 旁路滚动：任务跑着的时候，顺手把“你看的那页”也滚一遍
+#
+# 为什么不是再开一条线程：Playwright 的同步接口只认创建它的那条线程，第二条线程
+# 拿不到 Page（见 BrowserSession 的说明）。但主任务并不是一直忙——合并下载每 0.4
+# 秒才 tick 一次，中间大段空转。这里就借那些空档干活：一次只发一两条很小的
+# evaluate，位移仍然交给页面里的 rAF 逐帧推进。
+#
+# 于是“暂停 / 调速实时”就成立了：页面自己帧帧在走，Python 只在空档里把“新速度 /
+# 停一下”推下去，延迟不超过 min_gap（0.15 秒）——不需要 async 重写，也不开第二
+# 条 CDP 连接。
+#
+# 唯一的规矩：只滚“你看的那页”，而且那页不能正是任务自己在滚的那页（否则两条
+# 指令抢同一个 scrollY，页面会乱跳）。
+# --------------------------------------------------------------------------- #
+class SideScroller:
+    def __init__(self, ctx, cfg: Config, ctl: Controller, log, job_page=None) -> None:
+        self.ctx = ctx
+        self.cfg = cfg
+        self.ctl = ctl
+        self.log = log or (lambda *_: None)
+        self.job_page = job_page          # 任务自己那页：不能同时被旁路滚
+        self.page = None
+        self.state = "idle"               # idle / arming / running / done
+        self.speed = 0
+        self.paused = False
+        self.arm_at = 0.0
+        self.last_y = None
+        self.bottom_seen = None
+        self.at_from = None               # 到页底的时刻（页面还可能继续长高）
+        self.still_from = None            # 纹丝不动的起始时刻
+        self.min_gap = 0.05               # 暂停 / 调速的检查间隔（没变就不发 evaluate）
+        self.probe_every = 0.5            # 读 y / 页面高度（到底没有）的间隔
+        self.at_bottom_secs = 2.0         # 到底后再等这么久没长高就算滚完
+        self.still_secs = 20.0            # 这么久纹丝不动就不再干等
+        self._last_pump = 0.0
+        self._last_probe = 0.0
+        self._menu_muted = False          # 这一页的右键菜单守卫装上了没有
+
+    # ---------------------------- 对外 ---------------------------- #
+    def running(self) -> bool:
+        return self.state in ("arming", "running")
+
+    def pending(self) -> bool:
+        """还在滚，或者请求刚排上还没开滚。"""
+        return self.running() or self.ctl.has_side_scroll()
+
+    def close(self) -> None:
+        """任务收尾时调用：还在滚就停下并说明，不会悄悄留个一直在动的页面。"""
+        if self.state in ("arming", "running"):
+            if self.page is not None:
+                _smooth_stop(self.page)
+            self.log("旁路滚动：任务收尾了，这页先停下")
+        self.state = "done"
+        self.ctl.side_active = False
+
+    def pump(self) -> None:
+        """由 Controller.sleep() 在每个空档里调；不看调用频率，自己节流。"""
+        now = time.time()
+        if now - self._last_pump < self.min_gap:
             return
+        self._last_pump = now
+
+        if self.state == "idle":
+            req = self.ctl.take_side_scroll()
+            if req is not None:
+                self._begin(req)
+            return
+
+        if self.state == "arming":
+            if now < self.arm_at:
+                return
+            if not _smooth_start(self.page, self.speed, 0):
+                self._finish("旁路滚动：这页启动不了脚本滚动，先用滚轮自己看")
+                return
+            self.state = "running"
+            self.last_y = _scroll_y(self.page)
+            self.ctl.side_active = True
+            if not self._menu_muted:
+                # 滚起来之后再装：`_mute_menu` 要 evaluate，冷页面上可能要等几百毫秒，
+                # 放在起步前会把“按下重新滚动”到“真的开始滚”这段拖长
+                self._menu_muted = True
+                _mute_menu(self.page, self.cfg)
+            self.log(f"旁路滚动：已起步（{self.speed}px/s）——下载照常，暂停 / 调速立刻生效")
+            return
+
+        if self.state != "running":
+            return
+        if self.ctl.stopped:
+            self._finish("旁路滚动：已停止")
+            return
+        page = self.page
+        if not _page_alive(page):
+            self._finish("旁路滚动：这页被关掉了，停止")
+            return
+
+        # 暂停 / 继续：页面里的 rAF 停住但位置留着，继续时从原处接着走
+        if not self.ctl.running:
+            if not self.paused:
+                _smooth_set(page, paused=True)
+                self.paused = True
+            return
+        if self.paused:
+            _smooth_set(page, paused=False)
+            self.paused = False
+
+        live = self.ctl.speed_or(self.cfg.speed)
+        if live != self.speed:                     # 调速：下一帧就是新速度
+            self.speed = live
+            _smooth_set(page, speed=live)
+
+        # 到底没有：这个读起来贵一点（两条 evaluate），所以低频探；暂停 / 调速那种
+        # “变了才发一条”的检查每 0.05 秒就能跑一次，所以手感是即时的。
+        if now - self._last_probe < self.probe_every:
+            return
+        self._last_probe = now
+
+        y = _scroll_y(page)
+        bottom = _bottom_gap(page)
+        if bottom is None:
+            self._finish("旁路滚动：读不到页面高度（页面在跳转？），先停")
+            return
+
+        if y >= bottom - 4:
+            # 到底了。合并页那种会随图片继续长高，所以先别收工：高度没再变才算滚完。
+            if bottom != self.bottom_seen:
+                self.bottom_seen = bottom
+                self.at_from = now
+            elif self.at_from is not None and now - self.at_from >= self.at_bottom_secs:
+                self._finish("旁路滚动：已滚到底")
+            self.last_y = y
+            self.still_from = None
+            return
+
+        self.at_from = None
+        if self.last_y is not None and abs(y - self.last_y) < 1:
+            if self.still_from is None:
+                self.still_from = now
+            elif now - self.still_from >= self.still_secs:
+                self._finish("旁路滚动：滚了 20 秒页面纹丝不动，先停（内容可能在内部容器里滚，"
+                             "或标签页切到后台被浏览器挂了动画）")
+                return
+        else:
+            self.still_from = None
+        self.last_y = y
+
+    # ---------------------------- 内部 ---------------------------- #
+    def _begin(self, cfg: Config) -> None:
+        page = _front_page(self.ctx, self.job_page)
+        if not _page_alive(page):
+            self._finish("旁路滚动：窗口里没找到能滚的标签页（点“开始”打开网址，或自己开一页）")
+            return
+        if page is self.job_page:
+            self._finish("旁路滚动：你看的这页正被任务自己滚着，等它跑完")
+            return
+        if not _smooth_install(page):
+            self._finish("旁路滚动：这页装不上脚本滚动（站点限制），先用滚轮自己看")
+            return
+
+        self.page = page
+        self.cfg = cfg
+        self.speed = self.ctl.speed_or(cfg.speed)
+        _to_top(page)
+        self.state = "arming"
+        self.arm_at = time.time() + 0.25          # 回到顶部后给排版一点时间
+        try:
+            name = str(page.title() or "").strip()
+        except Exception:                          # noqa: BLE001
+            name = ""
+        self.log(f"旁路滚动：{name or '你看的那页'} —— 回到顶部，按 {self.speed}px/s 再滚一遍"
+                 "（下载不停，暂停 / 调速立刻生效）")
+
+    def _finish(self, msg: str) -> None:
+        if self.page is not None:
+            _smooth_stop(self.page)
+        self.state = "done"
+        self.ctl.side_active = False
+        self.log(msg)
 
 
 # --------------------------------------------------------------------------- #
@@ -832,7 +1164,28 @@ def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
 
     合并 / 只滚动跑完就直接返回（任务自己结束）：浏览器是常驻的，页面留在窗口里
     不关，再看一遍由界面上“重新滚动”另排一个任务来做。
+
+    另外挂了一个“旁路滚动”（SideScroller）：任务跑着的时候点“重新滚动”，滚的是
+    另一个标签页，靠的就是这里的 pump 在任务等待的空档里推进。
     """
+    side = SideScroller(ctx, cfg, ctl, log, job_page=page)
+    ctl.pump = side.pump
+    try:
+        page = _run_job_body(ctx, page, cfg, log, ctl, headless)
+        # 主任务干完了，但你看的那页还在滚：等它滚完再收尾，这样暂停 / 调速 / 停止
+        # 对它照样有效（收尾太早，按钮就都灰了，那页会变成没人管的自动滚动）。
+        if side.pending() and not ctl.stopped:
+            log("下载 / 翻页这边收尾了，先把“重新滚动”那页滚到底（暂停 / 调速 / 停止照旧可用）")
+            while side.pending() and not ctl.stopped:
+                if not ctl.sleep(0.1):
+                    break
+        return page
+    finally:
+        ctl.pump = None
+        side.close()
+
+
+def _run_job_body(ctx, page, cfg: Config, log, ctl: Controller, headless: bool):
     if not headless and cfg.page_mode == "merge":
         _maximize(ctx, page, log)     # 合并页要整屏看，可视高度 = 屏幕可用高度
     total = max(1, int(cfg.pages))
@@ -841,14 +1194,16 @@ def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
     if cfg.page_mode == "scroll":
         _run_scroll(page, cfg, ctl, log)
         if not ctl.stopped:
-            log("只滚动任务结束：页面滚到底就停在原处，窗口不关；要再看一遍点“重新滚动”，"
+            log("只滚动任务结束：页面滚到底就停在原处，窗口不关；"
                 "要下一篇就点“开始”（新标签页打开，这页留着）")
         return page
 
     if cfg.page_mode == "merge":
         merge.run_merge(page, ctx, cfg, ctl, log)
+        # set_content 换掉了整份文档，监听器跟着旧文档一起没了，这里补一份
+        _mute_menu(page, cfg)
         if not ctl.stopped:
-            log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；要按当前速度看一遍点“重新滚动”，"
+            log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；"
                 "要下一篇就点“开始”（新标签页打开，这页留着）")
         return page
 
@@ -948,6 +1303,17 @@ def _page_alive(page) -> bool:
 # --------------------------------------------------------------------------- #
 # 常驻浏览器：整个程序只开一个窗口
 # --------------------------------------------------------------------------- #
+def _mute_menu(page, cfg: Config) -> None:
+    """右键已经被拿去当“开始”了，就别让浏览器再弹它自己的菜单挡路。
+
+    只在勾着“右键即开始”时生效——不勾时右键不是快捷键，菜单该照常弹。
+    拦在页面里（见 `browser_core._install_ctx_menu`），浏览器自己的标签栏 /
+    地址栏 / 工具栏拦不到（那是浏览器 UI，不是页面）。
+    """
+    if getattr(cfg, "right_click_start", False) and page is not None:
+        _install_ctx_menu(page)
+
+
 class BrowserSession:
     """一个进程里只保留一个浏览器窗口，后续任务都复用它。
 
@@ -1112,6 +1478,7 @@ class BrowserSession:
             self._log("窗口里没有可滚的页面（标签页都关了），先在浏览器里打开一个网页")
             return "没有可滚的页面"
         self._page = page          # 记住这次滚的是哪页，下次认不出前台时还有得退
+        _mute_menu(page, cfg)      # 用户正看的这页（可能是自己手开的标签页）也装上
         try:
             where = (page.url or "").strip()
         except Exception:
@@ -1216,6 +1583,7 @@ class BrowserSession:
             else:
                 page = _pick_page(self._ctx)
             self._page = page
+            _mute_menu(page, cfg)          # 这个窗口里新开的页：右键不弹菜单
             return page
 
         # 复用同一个窗口：新开一个标签页，上一篇留着不动（可以回头对照）。
@@ -1236,6 +1604,7 @@ class BrowserSession:
                 self._ctx.clear_cookies()
             except Exception:
                 pass
+        _mute_menu(page, cfg)
         return page
 
     def _keep_old(self, old) -> None:
@@ -1272,10 +1641,20 @@ class App:
         # 常驻浏览器：整个程序只开一个窗口，点多少次“开始”都复用它（见 BrowserSession）
         self.session = BrowserSession(self.log, self._job_finished)
         self._busy = False               # 当前有没有任务在跑（跑任务 / 重新滚动都算）
+        self._job_scrolls = False        # 这个任务本身是不是在滚页面（“只滚动”/“重新滚动”）
+        self._scroll_btn_text = "滚动"    # 滚动键当前文案：“滚动”/“暂停”（变的时候才 configure）
         self._speed_guard = False        # 调速条 / 输入框互相回写时防循环
         self._speed_after = None         # 调速日志防抖
         self._pending_speed = None
         self._drain_after = None         # 日志队列轮询的 after id（关窗口前要取消）
+        self._right = RightClickWatcher()  # 全局右键 = 开始（见 RightClickWatcher）
+        self._space = SpaceWatcher()     # 全局空格 = 暂停 / 继续滚动
+        # 全局 ← / →：按一下减速 / 加速一档
+        self._slow_key = KeyWatcher(self.VK_LEFT, self.ARROW_GAP)
+        self._fast_key = KeyWatcher(self.VK_RIGHT, self.ARROW_GAP)
+        self._keys_after = None          # 全局按键轮询的 after id（关窗口前要取消）
+        self._rc_warn_at = 0.0           # 右键“任务在跑”提示的限频时间戳
+        self._rc_busy = False            # 右键那一下还没走完（挡住 messagebox 里的重入）
 
         root.title("自动翻页滚动")
         root.minsize(560, 460)
@@ -1294,6 +1673,9 @@ class App:
             "reset_top": tk.BooleanVar(value=bool(self.cfg.reset_top)),
             "whole_first": tk.BooleanVar(value=bool(self.cfg.whole_first)),
             "auto_next": tk.BooleanVar(value=bool(self.cfg.auto_next)),
+            "right_click_start": tk.BooleanVar(value=bool(self.cfg.right_click_start)),
+            "space_pause": tk.BooleanVar(value=bool(self.cfg.space_pause)),
+            "arrow_speed": tk.BooleanVar(value=bool(self.cfg.arrow_speed)),
         }
         # 调速条的变量与输入框分开：Scale 只认数字，直接绑字符串变量会写出 "500.0"
         self.speed_scale_var = tk.DoubleVar(value=float(self.cfg.speed))
@@ -1393,6 +1775,35 @@ class App:
             opts, text="开始前编号 +1", variable=self.vars["auto_next"]
         )
         self.auto_box.pack(side="left", padx=(10, 2))
+        # 三个全局热键开关单独一行：塞在选项行里会把窗口撑得太宽
+        keys_bar = ttk.Frame(root, padding=(10, 0, 10, 4))
+        keys_bar.pack(fill="x")
+        # 全局右键：在浏览器 / 桌面上按右键也等于点“开始”（开关关掉就立刻失效）
+        self.right_box = ttk.Checkbutton(
+            keys_bar, text="右键即开始", variable=self.vars["right_click_start"]
+        )
+        self.right_box.pack(side="left", padx=(0, 8))
+        if not self._right.available:
+            self.right_box.configure(state="disabled")
+            self.vars["right_click_start"].set(False)
+        # 全局空格：在任何地方按空格 = 暂停 / 继续滚动
+        self.space_box = ttk.Checkbutton(
+            keys_bar, text="空格即暂停", variable=self.vars["space_pause"]
+        )
+        self.space_box.pack(side="left", padx=(0, 8))
+        if not self._space.available:
+            self.space_box.configure(state="disabled")
+            self.vars["space_pause"].set(False)
+        # 全局 ← / →：按一下减速 / 加速一档
+        self.arrow_box = ttk.Checkbutton(
+            keys_bar, text="方向键调速", variable=self.vars["arrow_speed"]
+        )
+        self.arrow_box.pack(side="left", padx=(0, 8))
+        if not self._slow_key.available:
+            self.arrow_box.configure(state="disabled")
+            self.vars["arrow_speed"].set(False)
+        ttk.Label(keys_bar, text="（全局：在浏览器里按也算；← → 每下 %d px/秒）" % self.SPEED_STEP,
+                  foreground="#888780").pack(side="left")
         ttk.Label(opts, textvariable=self.next_hint, foreground="#888780").pack(side="left")
         # 网址 / 复选框一变就刷新“点开始会打开哪篇”；放在控件都建好之后再挂 trace
         self.vars["url"].trace_add("write", lambda *_a: self._sync_auto_next())
@@ -1404,15 +1815,14 @@ class App:
         bar.pack(fill="x")
         self.start_btn = ttk.Button(bar, text="开始", command=self.start)
         self.start_btn.pack(side="left", padx=4)
-        self.pause_btn = ttk.Button(bar, text="暂停", command=self.toggle_pause, state="disabled")
+        # 一个键管滚动：[滚动] → 滚起来 → 变[暂停] → 点一下定住 → 又变[滚动]。
+        # 默认就是“滚动”且一直可点（没任务时点它 = 滚当前窗口里那一页）。
+        self.pause_btn = ttk.Button(bar, text="滚动", command=self.toggle_pause)
         self.pause_btn.pack(side="left", padx=4)
         self.stop_btn = ttk.Button(bar, text="停止", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=4)
-        # “重新滚动”跟任务状态彻底解耦：只要窗口里还有页面就能滚，所以默认就是可点的
-        # （以前跑完任务才亮，程序一打开是灰的——那会儿还把“有没有跑过任务”当条件）
-        self.rescroll_btn = ttk.Button(bar, text="重新滚动", command=self.rescroll)
-        self.rescroll_btn.pack(side="left", padx=(12, 4))
-        ttk.Label(bar, text="（滚窗口里正在看的标签页，不用先“开始”）", foreground="#888780").pack(side="left")
+        ttk.Label(bar, text="（滚你正在看的那页；下载中也能点）",
+                  foreground="#888780").pack(side="left")
 
         ttk.Label(root, textvariable=self.status, padding=(12, 0)).pack(fill="x")
 
@@ -1426,7 +1836,22 @@ class App:
         scr.pack(side="right", fill="y")
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        # 空格已经被全局快捷键占用了：把按钮类自己的 <space> 绑定摘掉。否则焦点停在
+        # 某个按钮 / 复选框上时（点过它就有了），一次空格会“按一下按钮 + 切一次暂停”
+        # 各来一遍，正好抵销。Entry / Text 的 <space> 必须留着——网址、选择器还得能打空格。
+        for cls in ("TButton", "TCheckbutton", "TRadiobutton", "TCombobox", "TMenubutton"):
+            try:
+                self.root.unbind_class(cls, "<space>")
+            except tk.TclError:
+                pass
         self._drain_after = self.root.after(120, self._drain)
+        # 全局按键轮询：一直跑（关开关时只是不触发，这样无论什么时候勾上都立刻生效）
+        if self._right.available or self._space.available or self._slow_key.available:
+            self._keys_after = self.root.after(self.KEY_POLL_MS, self._tick_global_keys)
+            if (self.vars["right_click_start"].get() or self.vars["space_pause"].get()
+                    or self.vars["arrow_speed"].get()):
+                self.log("全局快捷键：右键 = 开始，空格 = 暂停 / 滚动，← → = 减速 / 加速"
+                         "（选项里可关；任务跑着时右键不打断）")
         # 开机顺手看一眼桌面上那个浏览器窗口还在不在（后台线程，不碰界面、不接管浏览器）
         self.root.after(200, self._probe_existing)
 
@@ -1534,8 +1959,8 @@ class App:
     def _probe_existing(self) -> None:
         """开机轻量问一句“上次那个浏览器窗口还在吗、里面还有页面吗”。
 
-        只查 CDP 的 HTTP 接口，不接管浏览器、不新起窗口；“重新滚动”本身不依赖它
-        （按钮一直是可点的），这里只是把结果写进日志，让人一眼看到“现在就能滚”。
+        只查 CDP 的 HTTP 接口，不接管浏览器、不新起窗口；这里只是把结果写进日志，
+        让人一眼看到“点开始会复用它，不会另开一个”。
         """
 
         def work() -> None:
@@ -1545,7 +1970,7 @@ class App:
                 count = 0
             if count > 0:
                 self.log(f"桌面上还开着上次的浏览器窗口（{count} 个网页）："
-                         "直接点“重新滚动”就能滚，不用先“开始”")
+                         "点“开始”会复用它，不另开窗口")
 
         threading.Thread(target=work, name="probe-window", daemon=True).start()
 
@@ -1573,10 +1998,92 @@ class App:
                     self._finish(msg, can_rescroll)
         except queue.Empty:
             pass
+        # 旁路滚动滚到底是浏览器线程自己收的尾（不发“完成”给 UI），按钮得在这里跟上：
+        # 滚完了就回到 [滚动]，还在滚就一直是 [暂停]。文本没变时 _sync 什么都不做。
+        self._sync_scroll_btn()
         try:
             self._drain_after = self.root.after(120, self._drain)
         except tk.TclError:
             self._drain_after = None       # 窗口已经关了，别再排下一次
+
+    # ---------------------------- 全局按键：右键 = 开始 / 空格 = 暂停 / ←→ = 调速 ---------------------------- #
+    KEY_POLL_MS = 40        # 轮询间隔：25 次/秒，人手按键远慢于这个
+    VK_LEFT, VK_RIGHT = 0x25, 0x27   # 键盘上的 ← / →
+    ARROW_GAP = 0.08        # 秒：← → 是“按一下跳一档”，连按要能连续生效，所以只挡抖动
+    SPEED_STEP = 100        # 每按一下 ← / → 改多少 px/秒
+    SPEED_MIN = 20          # 和调速滑块的下限对齐
+
+    def _tick_global_keys(self) -> None:
+        """每 40ms 问一次“右键 / 空格 / ← / → 刚按下了吗”。全在 Tk 线程里。"""
+        self._keys_after = None
+        try:
+            if self._right.poll() and self.vars["right_click_start"].get():
+                self._on_right_click()
+            if self._space.poll() and self.vars["space_pause"].get():
+                self._on_space()
+            # 方向键始终 poll（更新“按着没”的状态），开不开只决定要不要真改速度——
+            # 否则关着的时候按下的那一下会被记成“已经按着”，重新勾上后第一下就漏了
+            slow, fast = self._slow_key.poll(), self._fast_key.poll()
+            if self.vars["arrow_speed"].get():
+                if slow:
+                    self._on_arrow(-self.SPEED_STEP)
+                if fast:
+                    self._on_arrow(+self.SPEED_STEP)
+        except Exception:                     # noqa: BLE001 —— 快捷键绝不能把界面带崩
+            pass
+        try:
+            self._keys_after = self.root.after(self.KEY_POLL_MS, self._tick_global_keys)
+        except tk.TclError:
+            self._keys_after = None           # 窗口已经关了
+
+    def _on_arrow(self, delta: int) -> None:
+        """← / → = 减速 / 加速一档。
+
+        改的是界面上那个速度值，所以走的是输入框同一条路：滑块跟着动、小字跟着变，
+        任务跑着的时候还会立刻下发给正在滚的页面（`_apply_speed`）。
+        只卡下限：用户手输过 6000 就继续在 6000 附近调，别被滑块的 5000 拉回去。
+        """
+        try:
+            current = int(float(self.vars["speed"].get()))
+        except (TypeError, ValueError):
+            current = int(self.cfg.speed)     # 输入框正处于 “8” 这种中间态，退回到上次的值
+        value = max(self.SPEED_MIN, current + delta)
+        if value == current:
+            return                            # 已经到底了，别白写一遍变量
+        self.vars["speed"].set(str(value))    # 触发 _on_speed_text：滑块 + 立刻下发
+
+    def _on_space(self) -> None:
+        """空格 = 滚动 / 暂停（和按钮完全同一条路：没在滚就先滚起来，在滚就定住）。
+
+        没在跑的时候**保持安静**：全局空格必然会在别处打字时被按到，往日志里刷
+        “现在没任务”只会污染日志，而这时用户本来也不在看这个窗口。这里也顺手挡住了
+        “没任务时一按空格就开滚”——那个只有点按钮才会发生。
+        """
+        if not self._running():
+            return
+        self.toggle_pause()
+
+    def _on_right_click(self) -> None:
+        """右键命中 = 点一下“开始”。
+
+        任务跑着的时候**不打断**：点“开始”按钮的语义是“先结束上一个再开新的”，
+        但全局右键是随手一按，误触概率太高，所以这时只记一行日志（限频 5 秒）。
+        想换下一篇：先点“停止”（`stop()` 会把 `_busy` 清掉），再右键。
+        """
+        if self._rc_busy:
+            return                            # 上一按还在走（比如正弹参数错误的对话框）
+        if self._running():
+            now = time.monotonic()
+            if now - self._rc_warn_at > 5.0:
+                self._rc_warn_at = now
+                self.log("右键：当前任务还在跑，这次不算数（右键不打断在跑的任务；要换一篇先点“停止”）")
+            return
+        self._rc_busy = True
+        try:
+            self.log("右键即开始：等同点了一下“开始”")
+            self.start()
+        finally:
+            self._rc_busy = False
 
     # ---------------------------- 控制 ---------------------------- #
     def _read_config(self, strict: bool = True, require_url: bool = True) -> Config | None:
@@ -1646,6 +2153,9 @@ class App:
             keep_login=bool(self.vars["keep_login"].get()),
             reset_top=bool(self.vars["reset_top"].get()),
             auto_next=auto_next,
+            right_click_start=bool(self.vars["right_click_start"].get()),
+            space_pause=bool(self.vars["space_pause"].get()),
+            arrow_speed=bool(self.vars["arrow_speed"].get()),
         )
 
     def start(self) -> None:
@@ -1677,10 +2187,12 @@ class App:
         self.ctl.set_speed(run_cfg.speed)   # 以界面当前值为准，运行中随时可改
         self.status.set("运行中…")
         self.start_btn.configure(state="disabled")
-        self.pause_btn.configure(state="normal", text="暂停")
         self.stop_btn.configure(state="normal")
-        self.rescroll_btn.configure(state="disabled")
         self._busy = True
+        self._job_scrolls = (run_cfg.page_mode == "scroll")   # 只为“暂停”判断有没有滚动可停
+        # 只滚动任务马上开始滚 → 按钮显示 [暂停]；合并 / 翻页任务主流程不滚 →
+        # 还是 [滚动]，点一下就能旁路滚你看的那一页。
+        self._sync_scroll_btn(force=True)
         self._worker(run_cfg, self.ctl)
         self._show_run_url(cfg, run_cfg)
 
@@ -1713,64 +2225,113 @@ class App:
     def rescroll(self) -> None:
         """把窗口里当前正在看的那一页再滚一遍：不重新抓取、不重新合并、也不看网址栏。
 
-        任务已经结束、浏览器窗口还留着，所以在常驻线程里另排一个小任务来做，
-        这样“开始”不会被卡住，滚的时候也照样能暂停 / 停止。
+        任务没在跑：另排一个小任务给常驻线程，这样“开始”不会被卡住，滚的时候也
+        照样能暂停 / 停止。
+        任务正在跑（比如合并还在下图）：走旁路——不排队，直接借任务 tick 的空档
+        滚另一个标签页，所以下载照常、暂停 / 调速立刻生效。
         """
         if self._running():
+            self._rescroll_beside()
             return
         cfg = self._read_config(strict=False, require_url=False)
         if cfg is None:
-            self.log("参数不合法（页数 / 距离 / 速度 / 等待），改好再点“重新滚动”")
+            self.log("参数不合法（页数 / 距离 / 速度 / 等待），改好再点“滚动”")
             return
         self.ctl = Controller()
         self.ctl.set_speed(cfg.speed)
         self._busy = True
-        self.status.set("重新滚动中…")
+        self._job_scrolls = True                  # 这个任务本身就是滚动
+        self.status.set("滚动中…")
         self.start_btn.configure(state="disabled")
-        self.pause_btn.configure(state="normal", text="暂停")
         self.stop_btn.configure(state="normal")
-        self.rescroll_btn.configure(state="disabled")
-        self.log("重新滚动：滚当前正在看的标签页，回到顶部按当前速度再滚一遍（不重新抓取、不重新合并）")
+        self._sync_scroll_btn(force=True)
+        self.log("滚动：滚当前正在看的标签页，回到顶部按当前速度再滚一遍（不重新抓取、不重新合并）")
         self.session.submit(cfg, self.ctl, rescroll=True)
 
-    def toggle_pause(self) -> None:
-        if self.ctl is None:
+    def _rescroll_beside(self) -> None:
+        """任务跑着的时候点“重新滚动”：不排队，让主任务在空档里滚你看的那页。
+
+        只有一次“请求”跨线程：把 Config（纯数据）放进 Controller，浏览器线程在
+        每 0.4 秒的 tick 间隙里取走并开滚。Page 对象全程不离开浏览器线程。
+        """
+        cfg = self._read_config(strict=False, require_url=False)
+        if cfg is None:
+            self.log("参数不合法（页数 / 距离 / 速度 / 等待），改好再点“滚动”")
             return
-        if self.ctl.running:
-            self.ctl.pause()
-            self.pause_btn.configure(text="继续")
-            self.status.set("已暂停")
-            self.log("已暂停")
-        else:
-            self.ctl.resume()
-            self.pause_btn.configure(text="暂停")
-            self.status.set("运行中…")
-            self.log("继续")
+        if self.ctl is None or not self.ctl.request_side_scroll(cfg):
+            self.log("这一页已经在滚了（或者刚点过还没起步）；等它滚到底、或点“停止”再点一次")
+            return
+        self.log(f"不用等下载：{int(cfg.speed)}px/s 先滚你看的那页，下一个空档就起步"
+                 "——下载照常，暂停 / 调速立刻生效")
+        self._sync_scroll_btn()
+
+    def _scrolling(self) -> bool:
+        """现在有没有“在滚的东西”：任务本身在滚，或者旁路正在滚 / 刚排上还没起步。"""
+        if self._job_scrolls:
+            return True
+        ctl = self.ctl
+        return bool(ctl is not None and (ctl.side_active or ctl.has_side_scroll()))
+
+    def toggle_pause(self) -> None:
+        """一个键管滚动：没在滚就滚起来，正在滚就暂停，暂停中接着滚。
+
+        顺序是“先滚动、后暂停”：按钮默认是 [滚动]，点下去开始滚当前那一页（走
+        rescroll()，不重新抓取 / 不重新合并），滚起来之后才变成 [暂停]。
+
+        “暂停”只管滚动：只把正在滚的那页定住，下载和补图照常继续。`Controller.sleep()`
+        根本不看暂停标志，只剩滚动循环自己读，所以按下去不会让下载停一拍。
+        """
+        if self._running() and self._scrolling():
+            if self.ctl.running:                  # 正在滚 → 暂停
+                self.ctl.pause()
+                self.status.set("已暂停滚动")
+                self.log("已暂停滚动：这页定住不动，下载 / 补图照常继续（点“滚动”接着滚）")
+            else:                                 # 暂停中 → 滚动（从原处接着走）
+                self.ctl.resume()
+                self.status.set("运行中…")
+                self.log("滚动：从原处接着走（下载本来就没停过）")
+            self._sync_scroll_btn(force=True)
+            return
+        # 没在滚：把你看的那一页滚起来（任务跑着时走旁路，不占任务队列）
+        self.rescroll()
+        self._sync_scroll_btn()
+
+    def _sync_scroll_btn(self, force: bool = False) -> None:
+        """让按钮文案跟真实状态一致：滚动中 = [暂停]，其余时候 = [滚动]。
+
+        旁路滚动滚到底是浏览器线程自己收的尾，UI 收不到通知，所以 `_drain` 每
+        120ms 顺手同步一次；文本没变就什么都不做（不然会一直 configure，闪）。
+        """
+        want = "暂停" if (self._running() and self.ctl.running and self._scrolling()) else "滚动"
+        if force or want != self._scroll_btn_text:
+            self._scroll_btn_text = want
+            self.pause_btn.configure(text=want, state="normal")
 
     def stop(self) -> None:
         if self.ctl is not None and self._running():
             self.ctl.stop()
             self._busy = False
+            self._job_scrolls = False
             self.status.set("已停止 · 浏览器窗口保留，可继续手动查看")
             self.log("已停止：任务结束，浏览器窗口保留；下次“开始”直接复用这个窗口")
             self.start_btn.configure(state="normal")
-            self.pause_btn.configure(state="disabled", text="暂停")
+            self._scroll_btn_text = ""        # 强制刷新：停下后应显示 [滚动]
+            self._sync_scroll_btn(force=True)
             self.stop_btn.configure(state="disabled")
-            # 停止只结束任务，页面还留在窗口里 → 重新滚动照样能用（不再跟着任务状态走）
-            self.rescroll_btn.configure(state="normal")
+            # 停止只结束任务，页面还留在窗口里
 
     def _finish(self, msg: str, can_rescroll: bool = False) -> None:
         """任务收尾：按钮全部恢复。
 
-        can_rescroll 只用来记日志/兼容旧消息：重新滚动现在跟任务结果无关，
-        只要窗口里还有页面就能点（点下去发现没页面会自己说明原因）。
+        can_rescroll 只为兼容旧调用保留：界面上已经没有“重新滚动”按钮了，
+        这个参数现在不控制任何控件状态。
         """
         self._busy = False
+        self._job_scrolls = False
         self.status.set(msg)
         self.start_btn.configure(state="normal")
-        self.pause_btn.configure(state="disabled", text="暂停")
+        self._sync_scroll_btn(force=True)     # 收尾后按钮回到 [滚动]（还能再滚一遍）
         self.stop_btn.configure(state="disabled")
-        self.rescroll_btn.configure(state="normal")
 
     def on_close(self) -> None:
         if self._drain_after is not None:
@@ -1779,6 +2340,12 @@ class App:
             except Exception:
                 pass
             self._drain_after = None
+        if self._keys_after is not None:
+            try:
+                self.root.after_cancel(self._keys_after)   # 先停轮询，关窗口途中别再触发快捷键
+            except Exception:
+                pass
+            self._keys_after = None
         cfg = self._read_config(strict=False)   # 关窗口别弹窗：参数不合法就跳过保存
         if cfg is not None:
             save_config(cfg)
