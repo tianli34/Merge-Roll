@@ -74,6 +74,11 @@ class FakePage:
         self.init_scripts = []        # page.add_init_script 装过什么
 
     @property
+    def context(self):
+        """真 Playwright 里 page.context 就是它所属的 BrowserContext。"""
+        return self.ctx
+
+    @property
     def url(self):
         return f"https://fake.local/p{self.idx}"
 
@@ -124,7 +129,7 @@ class FakePage:
                 self.smooth_guard = "S.guard = true" in script
             if "S.stop()" in script:
                 self.smooth_stopped = True
-                self.smooth_guard = False        # 真页面里 stop 是连着 guard=false 一起发的
+                # 注意：停滚**不再**顺带把空格守卫撤掉（守卫是页面模式，归热键开关管）
             if "start(s, l)" in script and isinstance(arg, (list, tuple)):
                 limit = int(arg[1] or 0)
                 start = self._y
@@ -203,6 +208,11 @@ class FakeContext:
         self.empty_from = empty_from
         self.pages = [FakePage(self)]
         self.closed = False
+        self.init_scripts = []        # ctx.add_init_script 装过什么（挂在上下文上）
+
+    def add_init_script(self, script):
+        """Playwright 的上下文级“每个新文档都跑一遍”：假上下文只记下来。"""
+        self.init_scripts.append(script)
 
     def new_page(self):
         page = FakePage(self)
@@ -491,6 +501,9 @@ def case_merge_whole_list():
     assert not ctx.scrolled, f"合并后不应自动滚动：{ctx.scrolled}"
     assert any("整组图片地址" in line for line in logs), logs
     assert any("未自动滚动" in line for line in logs), logs
+    # 合并页是 set_content 出来的新文档：守卫要跟着补上，不然用户“按空格开始滚”那一下
+    # 浏览器先把页面翻一屏（这次修的就是这个）
+    assert ctx.pages[0].smooth_guard is True, "合并完的空格守卫没补上"
     print("case_merge_whole_list OK", ctx.gotos)
 
 
@@ -534,10 +547,11 @@ def case_scroll_only():
 
 
 def case_rescroll():
-    """“重新滚动”：同一页回顶部再滚一遍，不重新打开网址、不重新合并。"""
+    """“滚动”：从当前位置往下滚，不重新打开网址、不重新合并、也不回顶部。"""
     ctx = FakeContext(page_height=3000)
     install_fake(ctx)
     page = ctx.pages[0]
+    page._y = 1000                     # 停在半中间：点滚动应该从这儿接着走
     logs = []
     ctl = app.Controller()
     cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
@@ -546,10 +560,24 @@ def case_rescroll():
     app._rescroll_page(page, cfg, ctl, logs.append)
 
     assert ctx.gotos == [], f"重新滚动不应重新打开网址：{ctx.gotos}"
-    assert ctx.scrolled.get(1, 0) >= 3000 - 860, ctx.scrolled
+    # 只走了“当前位置 → 底部”这一段；若回到顶部再滚，这里会是 2140
+    assert ctx.scrolled.get(1, 0) == 3000 - 860 - 1000, ctx.scrolled
+    assert page._y == 3000 - 860, f"应停在底部，实际 {page._y}"
     assert any("重新滚动" in line for line in logs), logs
     assert any("已重新滚到底" in line for line in logs), logs
     print(f"case_rescroll OK 滚动 {ctx.scrolled}")
+
+    # 已经在底部：不硬滚，也不回顶部，只提示一句
+    ctx2 = FakeContext(page_height=3000)
+    install_fake(ctx2)
+    pg2 = ctx2.pages[0]
+    pg2._y = 3000 - 860
+    logs2 = []
+    app._rescroll_page(pg2, cfg, app.Controller(), logs2.append)
+    assert ctx2.scrolled.get(1, 0) == 0, ctx2.scrolled
+    assert pg2._y == 3000 - 860, f"已经在底部就不该动它（更不该回顶部），实际 {pg2._y}"
+    assert any("已经在最底部" in line for line in logs2), logs2
+    print("case_rescroll 已在底部 OK")
 
 
 def case_rescroll_front_tab():
@@ -695,7 +723,8 @@ def case_side_scroll():
 
     assert side.state == "done", side.state
     assert front.smooth_stopped, "滚完要停掉页面里的 rAF，不能一直转"
-    assert front.smooth_guard is False, "滚完要把空格还给浏览器（不然在这页永远翻不了页）"
+    assert front.smooth_guard is True, \
+        "滚完守卫要留着：空格是热键，下一按“接着滚”不能被浏览器当成翻页"
     assert ctx.scrolled.get(2, 0) >= 6000 - 860, f"前台那页该被滚到底：{ctx.scrolled}"
     assert ctx.scrolled.get(1, 0) == 0, f"下载那页一点都不能动：{ctx.scrolled}"
     assert any("旁路滚动" in line for line in logs), logs
@@ -963,28 +992,41 @@ def case_arrow_key():
 
 
 def case_space_guard():
-    """空格守卫：滚动期间把空格从浏览器手里抢过来（不然一暂停就往下跳一屏）。
+    """空格守卫：热键管着这一页的时候，把空格从浏览器手里抢过来（不然一暂停就往下跳一屏）。
 
-    三条硬要求：
-    - 开滚时开守卫，滚完 / 停止立刻撤（之后空格还是正常的翻页）；
-    - 暂停 / 调速那两次下发**不能**顺手把守卫撤掉——一暂停空格又变翻页就白做了；
-    - 滚轮模式没有 rAF 滚动器，守卫得由 `_scroll_distance_wheel` 自己装、自己撤。
+    四条硬要求：
+    - **接管一页就装**（`_prep_page` / `_arm_space`），不能等到“开滚”才装：合并完
+      第一次按空格开始滚，那一下要是在页面里没装守卫，浏览器先翻一屏（以前就是这毛病）；
+    - 滚完 / 停止**不撤**守卫（空格是热键，下一按“接着滚”不能翻页）；
+    - 暂停 / 调速那两次下发不能顺手把守卫撤掉；
+    - 热键关掉才还给浏览器，而且滚轮模式（没有 rAF 滚动器）也得自己装。
     """
     ctx = FakeContext(page_height=6000)
     install_fake(ctx)
     page = ctx.pages[0]
+    cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0)
 
-    assert app._smooth_install(page) is True
-    assert app._space_guard(page, True) is True and page.smooth_guard is True
+    # 接管页面就装好：这之后按空格才开始滚，浏览器不该先翻一屏
+    assert page.smooth_guard is None, "还没接过手的页面不该有守卫"
+    app._prep_page(page, cfg)
+    assert page.smooth_guard is True, "接管页面时就要装守卫（不等开滚）"
+
     app._smooth_set(page, paused=True)
     assert page.smooth_guard is True, "暂停时守卫不能掉（掉了一按空格又翻一屏）"
     app._smooth_set(page, paused=False, speed=900)
     assert page.smooth_guard is True, "调速也不能把守卫带掉"
     app._smooth_stop(page)
-    assert page.smooth_guard is False, "滚完要把空格还给浏览器"
-    print("case_space_guard 开关 OK")
+    assert page.smooth_guard is True, "停滚不撤守卫：下一按空格是热键，不是翻页"
+    print("case_space_guard 接管 / 开关 OK")
 
-    # 滚轮版：页面里原本没有 __autoScroll，靠 _scroll_distance_wheel 现装现撤
+    # 热键关掉：空格还给浏览器（不然关了开关那页永远翻不了页）
+    off = app.Config(url="https://fake.local/1.html", space_pause=False)
+    assert app._arm_space(page, off) is True and page.smooth_guard is False
+    app._arm_space(page, cfg)
+    assert page.smooth_guard is True
+    print("case_space_guard 热键关掉就还回去 OK")
+
+    # 滚轮版：页面里原本没有 __autoScroll，靠 _scroll_distance_wheel 现装（滚完不撤）
     ctx2 = FakeContext(page_height=60000)
     install_fake(ctx2)
     p2 = ctx2.pages[0]
@@ -998,10 +1040,10 @@ def case_space_guard():
         return out
 
     p2.evaluate = spy
-    cfg = app.Config(url="https://fake.local/1.html", speed=20000, distance=120, settle=0)
-    app._scroll_distance_wheel(p2, cfg, app.Controller(), 120)
+    cfg2 = app.Config(url="https://fake.local/1.html", speed=20000, distance=120, settle=0)
+    app._scroll_distance_wheel(p2, cfg2, app.Controller(), 120)
     assert seen and seen[0] is True, f"开滚前要装守卫：{seen}"
-    assert seen[-1] is False, f"滚完要撤守卫：{seen}"
+    assert seen[-1] is True, f"滚完要留着守卫（热键还开着）：{seen}"
     print("case_space_guard 滚轮路径 OK", seen)
 
     # 页面里装不上（站点限制 / 页面在跳转）时不能抛异常，只当作没这回事
@@ -1010,7 +1052,74 @@ def case_space_guard():
             raise RuntimeError("boom")
 
     assert app._space_guard(Dead(), True) is False
+    assert app._arm_space(Dead(), cfg) is False
     print("case_space_guard 装不上也不炸 OK")
+
+
+def case_space_cold_start():
+    """冷启动：守卫必须赶在用户第一下空格**之前**就在页面里。
+
+    用户报的“第一下拦不到”就是这个：以前守卫只在开滚时开（`_scroll_through`），
+    而“按空格开滚”那一下，按键和装守卫同时到，浏览器先翻了一屏。两条补救：
+    - 开机探到桌面窗口还在，就推一次 arm（`arm_only` 里 `_attach_existing`）；
+    - init script：换文档（下一页 / URL 递增 / goto）时新文档一出生就带着守卫，
+      中间没有“等下一次 _prep_page”的空档。
+    """
+    ctx = FakeContext()
+    install_fake(ctx)
+    page = ctx.pages[0]
+    cfg_on = app.Config(url="https://fake.local/1.html", space_pause=True)
+    cfg_off = app.Config(url="https://fake.local/1.html", space_pause=False)
+
+    assert app._arm_space(page, cfg_on) is True
+    assert page.smooth_guard is True, "接管就开守卫"
+    guard_scripts = [s for s in ctx.init_scripts if "guard = true" in s]
+    assert guard_scripts, f"要挂到上下文上（用户自己新开的标签页才有守卫）：{ctx.init_scripts}"
+    assert "__autoScroll" in guard_scripts[0]
+
+    before = len(ctx.init_scripts)
+    app._arm_space(page, cfg_on)
+    app._arm_space(page, cfg_on)
+    assert len(ctx.init_scripts) == before, "同一个开关状态只挂一份，别每页叠几十份"
+    print("case_space_cold_start init script OK")
+
+    # 热键关掉：当前文档还回去，新文档也得是“不拦”的样子，否则换一页又翻不了
+    assert app._arm_space(page, cfg_off) is True
+    assert page.smooth_guard is False
+    assert "guard = false" in ctx.init_scripts[-1], ctx.init_scripts[-1]
+    app._arm_space(page, cfg_off)
+    assert "guard = false" in ctx.init_scripts[-1], "关着的时候还是只挂一份"
+    print("case_space_cold_start 关掉后新文档也不拦 OK")
+
+    # 再打开：补一份 guard=true，后挂的生效（不去拆旧的，Playwright 也拆不了）
+    assert app._arm_space(page, cfg_on) is True
+    assert page.smooth_guard is True
+    assert "guard = true" in ctx.init_scripts[-1]
+    print("case_space_cold_start 来回切开关 OK")
+
+
+def case_single_instance():
+    """同一台电脑只留一个窗口：两个实例会各拿一套空格热键、各连一个浏览器会话，
+    按一下空格两边都动——看起来就像“改了没生效”，很难查。"""
+    if not hasattr(app, "_claim_single_instance"):
+        print("case_single_instance 跳过（非 Windows 实现）")
+        return
+    first = app._claim_single_instance()
+    second = app._claim_single_instance()
+    if first is False:
+        print("case_single_instance 跳过（测试机已经有实例在跑）")
+        return
+    assert first is True
+    assert second is False, "第二个实例必须被挡下来"
+    # 放掉互斥量，别影响后面的用例 / 别把互斥量一直握着
+    try:
+        import ctypes
+        if app._mutex_handle:
+            ctypes.windll.kernel32.CloseHandle(app._mutex_handle)
+            app._mutex_handle = None
+    except Exception:
+        pass
+    print("case_single_instance OK")
 
 
 def case_ctx_menu():
@@ -1043,7 +1152,8 @@ def case_ctx_menu():
     app.run_job(cfg2, lambda *_: None, app.Controller(), headless=True)
     for page in ctx2.pages:
         assert not page.ctx_menu_muted, "没勾“右键即开始”就不该屏蔽菜单"
-        assert not page.init_scripts, "也不该装 init script"
+        assert not any("__wbNoCtxMenu" in s for s in page.init_scripts), \
+            "也不该装右键菜单的 init script（空格守卫的那份另算）"
     print("case_ctx_menu 开关关掉就不拦 OK")
 
     # 页面拿不到（已关掉 / 在跳转）时不能抛异常
@@ -1089,6 +1199,8 @@ if __name__ == "__main__":
     case_right_click()
     case_space_key()
     case_space_guard()
+    case_space_cold_start()
+    case_single_instance()
     case_ctx_menu()
     case_arrow_key()
     print("\n全部逻辑用例通过")

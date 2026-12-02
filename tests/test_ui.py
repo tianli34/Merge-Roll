@@ -4,6 +4,7 @@ import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import json
 import tempfile
+import time
 import tkinter as tk
 import app
 
@@ -13,6 +14,9 @@ import app
 _orig_cfg_path = app.CONFIG_PATH
 _cfg_path = os.path.join(tempfile.gettempdir(), "auto_next_page_test_config.json")
 app.CONFIG_PATH = _cfg_path
+# 开机探窗口会真的去连桌面上的浏览器（顺手装空格守卫）——测试里一律当成“没有窗口”，
+# 不然跑一次测试就会去碰用户正开着的那个 Edge。
+app.existing_page_count = lambda: 0
 with open(_cfg_path, "w", encoding="utf-8") as fh:
     json.dump({
         "url": "https://www.nnao.cc/Articles/Content/3739.html", "selector": "text=下一页",
@@ -55,8 +59,8 @@ submitted = []
 _orig_submit = app.BrowserSession.submit
 
 
-def _fake_submit(_self, cfg, ctl, headless=False, rescroll=False):
-    submitted.append((cfg, rescroll))
+def _fake_submit(_self, cfg, ctl, headless=False, rescroll=False, arm_only=False):
+    submitted.append((cfg, rescroll, arm_only))
 
 
 app.BrowserSession.submit = _fake_submit
@@ -366,22 +370,78 @@ assert ui.ctl.running, "再按空格应该继续滚"
 assert str(ui.pause_btn.cget("text")) == "暂停", ui.pause_btn.cget("text")
 print("space resumes OK")
 
-# 没有任务在跑：安静地什么都不做（全局空格一定会在别处打字时被按到，别刷日志）
+# 没有任务在跑：要“你确实在看图”才放行，否则安静
+# （全局空格是系统级轮询，在任何程序里打字都会命中）
 ui._busy = False
 ui._job_scrolls = False
+ui.ctl = None
+_orig_front, _orig_typing = ui._app_in_front, ui._typing_focus
+_orig_browser = ui._browser_in_front
 _orig_log, _logged = ui.log, []
 ui.log = lambda text: _logged.append(text)
+try:
+    ui._app_in_front = lambda: False          # 在别的程序里按的
+    ui._browser_in_front = lambda: False
+    ui._typing_focus = lambda: False
+    ui._space.hit = 1
+    _tick_once()
+    # 不该真去滚，但要留一条“这一下为什么不算”的日志——不然按了没反应没处查
+    assert not any("滚动" in line or "暂停" in line for line in _logged), \
+        "既不在本程序也不在浏览器，空格不该动: %s" % _logged
+    assert any("空格没生效" in line for line in _logged), \
+        "被挡掉也要说一句，否则分不清是没生效还是没装上: %s" % _logged
+
+    _logged.clear()
+    ui._app_in_front = lambda: True           # 窗口在前台，但焦点在网址栏
+    ui._typing_focus = lambda: True
+    ui._space.hit = 1
+    _tick_once()
+    assert not any("滚动" in line or "暂停" in line for line in _logged), \
+        "焦点在输入框里，空格只是打字: %s" % _logged
+finally:
+    ui.log = _orig_log
+    ui._app_in_front = _orig_front
+    ui._typing_focus = _orig_typing
+    ui._browser_in_front = _orig_browser
+print("space quiet when idle OK")
+
+# 没任务 + 前台是浏览器（看图时就这个场景）：空格 = 点[滚动]，先把当前页滚起来
+submitted.clear()
+app.BrowserSession.submit = _fake_submit
+ui._app_in_front = lambda: False
+ui._browser_in_front = lambda: True
+ui._typing_focus = lambda: False
 try:
     ui._space.hit = 1
     _tick_once()
 finally:
-    ui.log = _orig_log
-assert not _logged, "没在跑的时候空格不该往日志里写东西: %s" % _logged
-print("space quiet when idle OK")
+    app.BrowserSession.submit = _orig_submit
+    ui._app_in_front = _orig_front
+    ui._browser_in_front = _orig_browser
+    ui._typing_focus = _orig_typing
+assert submitted and submitted[-1][1] is True, submitted
+assert str(ui.pause_btn.cget("text")) == "暂停", ui.pause_btn.cget("text")
+ui._busy = False
+ui.ctl = None
+print("space starts scroll when browser in front OK")
+
+# _browser_in_front 的判定：前台进程名在 BROWSER_EXES 里才算浏览器
+_orig_owner = app._foreground_owner
+try:
+    app._foreground_owner = lambda: (False, "msedge.exe")
+    assert ui._browser_in_front() is True
+    app._foreground_owner = lambda: (False, "notepad.exe")
+    assert ui._browser_in_front() is False, "记事本不算浏览器"
+    app._foreground_owner = lambda: (True, "")
+    assert ui._browser_in_front() is False, "本程序的窗口不算浏览器"
+finally:
+    app._foreground_owner = _orig_owner
+print("browser-in-front detection OK")
 
 # 空格开关关掉：不暂停，但仍在轮询
 ui._busy = True
 ui._job_scrolls = True
+ui.ctl = app.Controller()
 ui.ctl.resume()
 ui.vars["space_pause"].set(False)
 ui._space.polls = 0
@@ -390,6 +450,53 @@ _tick_once()
 assert ui.ctl.running, "空格开关关掉后不该暂停"
 assert ui._space.polls >= 1, "空格开关关着也要继续轮询"
 print("space switch off OK (polls=%d)" % ui._space.polls)
+
+# 开关一变就得推到窗口里已有的页面：守卫装在页面里，不推的话关了开关那页的空格
+# 还被我们拦着（浏览器里按空格不翻页），勾上又要等下一次开滚才生效
+submitted.clear()
+app.BrowserSession.submit = _fake_submit
+ui.vars["space_pause"].set(False)
+try:
+    ui._on_space_toggle()
+finally:
+    app.BrowserSession.submit = _orig_submit
+assert submitted and submitted[-1][2] is True, f"开关一改要排一个只同步守卫的活：{submitted}"
+assert submitted[-1][0].space_pause is False, f"推下去的配置没带上开关状态：{submitted}"
+ui.vars["space_pause"].set(True)
+ui._want_guard = True            # 直接改 Tk 变量不触发 command，看护那边手动跟上
+print("space toggle pushes to pages OK")
+
+# 看护（`_guard_keeper` 每 3 秒调一次 `_arm_guard_once`）：桌面上有窗口、还没接管、
+# 热键开着 → 接管过来把“空格归工具”推下去（只接管、不新开标签页）。不推的话，
+# “程序刚打开、还没点过任何按钮”的第一下空格照样会被浏览器当成翻页：装守卫和按键同时到。
+_cold = []
+_orig_arm = app.BrowserSession.arm_space
+app.BrowserSession.arm_space = lambda _self, cfg: _cold.append(cfg.space_pause)
+_orig_count = app.existing_page_count
+try:
+    app.existing_page_count = lambda: 3
+    assert ui._arm_guard_once() is True, "探到窗口就该接管装守卫"
+finally:
+    app.BrowserSession.arm_space = _orig_arm
+    app.existing_page_count = _orig_count
+assert _cold == [True], f"探到窗口就该把守卫推下去：{_cold}"
+ui.vars["space_pause"].set(False)
+_cold.clear()
+app.BrowserSession.arm_space = lambda _self, cfg: _cold.append(cfg.space_pause)
+_orig_count = app.existing_page_count
+try:
+    app.existing_page_count = lambda: 3
+    ui._on_space_toggle()          # 取消勾选：看护也要知道别再去碰窗口
+    _cold.clear()                  # 上面这次推的是 off 状态，属于开关本身的同步，不算看护
+    assert ui._want_guard is False, "取消勾选后看护不该再去接管窗口"
+    assert ui._arm_guard_once() is False, "热键关着就什么都不做"
+finally:
+    app.BrowserSession.arm_space = _orig_arm
+    app.existing_page_count = _orig_count
+    ui.vars["space_pause"].set(True)
+    ui._want_guard = True
+assert _cold == [], f"热键关着就别去碰窗口里的页面：{_cold}"
+print("cold start arms guard OK")
 
 # 全局 ← / → = 减速 / 加速一档：改的就是界面上那个速度值（滑块、小字、跑着的页面一起动）
 ui._slow_key = _FakeKey()

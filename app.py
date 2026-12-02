@@ -24,6 +24,7 @@ from urllib.request import urlopen
 
 import merge
 from browser_core import (
+    _arm_space,
     _bottom_gap,
     _click_next,
     _goto,
@@ -32,10 +33,13 @@ from browser_core import (
     _scroll_through,
     _scroll_y,
     _set_bar,
+    _space_state,
+    _space_state_text,
     _smooth_install,
     _smooth_set,
     _smooth_start,
     _smooth_stop,
+    _space_ctx_script,
     _space_guard,
     _to_top,
     _use_smooth,
@@ -613,6 +617,48 @@ def _pick_page(ctx):
 
 VISIBILITY_JS = "() => [document.visibilityState, document.hasFocus()]"
 
+# 认“前台是不是浏览器”用的进程名（和 _window_titles 共用一份）
+BROWSER_EXES = {"msedge.exe", "chrome.exe", "chromium.exe", "firefox.exe", "brave.exe",
+                "360se.exe", "360chrome.exe", "qqbrowser.exe", "sogouexplorer.exe"}
+
+
+def _foreground_owner() -> tuple:
+    """看一眼前台窗口是谁：返回 (是不是本进程的窗口, 前台进程的 exe 名小写)。
+
+    拿不到（非 Windows、权限不足、没有前台窗口）就返回 (False, "")——调用方一律
+    当成“不是我、也不是浏览器”，宁可不触发也不要凭空空滚一下。
+    """
+    if os.name != "nt":
+        return False, ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False, ""
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) == os.getpid():
+            return True, ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)   # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False, ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return False, os.path.basename(buf.value).lower()
+        finally:
+            kernel32.CloseHandle(handle)
+        return False, ""
+    except Exception:                      # noqa: BLE001
+        return False, ""
+
+
 
 def _window_titles() -> list:
     """所有浏览器窗口的标题。
@@ -646,7 +692,7 @@ def _window_titles() -> list:
     except Exception:
         return []
 
-    browser_exes = {"msedge.exe", "chrome.exe", "chromium.exe"}
+    browser_exes = BROWSER_EXES
     titles: list = []
 
     def _exe_of(pid: int) -> str:
@@ -827,10 +873,12 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
 
 
 def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
-    """“再滚一遍”：不重新抓取、不重新合并，只把这一页从头滚到底。
+    """“再滚一遍”：不重新抓取、不重新合并，从当前位置往下滚到底。
 
-    page 由调用方决定：现在的“重新滚动”给的是窗口里正在看的那个标签页
-    （见 _front_page），所以网址栏填什么都不影响它滚哪一页。
+    **不回到顶部**：停在哪儿就从哪儿接着走——看到一半想继续看、或中途调过速度
+    再走一段，都按你现在的位置来。想从头看先自己滚上去（或按 Home）。
+    page 由调用方决定：给的是窗口里正在看的那个标签页（见 _front_page），
+    所以网址栏填什么都不影响它滚哪一页。
     """
     try:
         page.bring_to_front()
@@ -844,10 +892,15 @@ def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
     except Exception:
         bar = ""
 
-    log("重新滚动：回到顶部，按当前“滚动速度”把这一页再滚一遍")
-    _to_top(page)
-    if not ctl.sleep(0.3):
+    start_y = _scroll_y(page)
+    bottom = _bottom_gap(page)
+    if bottom is not None and start_y >= bottom - 4:
+        log("这一页已经在最底部，没东西可滚（想从头看：先手动滚上去，或按 Home）")
+        if bar:
+            _set_bar(page, bar)
         return
+
+    log(f"重新滚动：从当前位置 {int(start_y)}px 往下滚，按当前“滚动速度”滚到底（不回顶部）")
     _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True)
     if bar:
         _set_bar(page, bar)          # 恢复合并页左下角的“已合并 N 页 · M 张图”
@@ -864,7 +917,7 @@ def _page_height(page) -> int:
 
 def _process_page(page, cfg: Config, ctl: Controller, log, n: int, total: int) -> None:
     log(f"—— 第 {n}/{total} 页，滚动 {cfg.distance}px（{cfg.speed}px/s）——")
-    _mute_menu(page, cfg)        # 翻页 / 新标签页打开的这份文档也要装上
+    _prep_page(page, cfg)        # 翻页 / 新标签页打开的这份文档也要装上（右键 + 空格）
     if cfg.reset_top:
         _to_top(page)
         ctl.sleep(0.15)
@@ -928,6 +981,7 @@ def _scroll_distance_js(page, cfg: Config, ctl: Controller, distance: int) -> No
             time.sleep(0.05)
     finally:
         _smooth_stop(page)
+        _arm_space(page, cfg)     # 停下不再顺手撤守卫：空格是热键，下一按不能翻页
 
 
 def _scroll_distance_wheel(page, cfg: Config, ctl: Controller, distance: int) -> None:
@@ -939,9 +993,8 @@ def _scroll_distance_wheel(page, cfg: Config, ctl: Controller, distance: int) ->
     last = time.monotonic()
 
     # 滚轮模式下页面里没有 rAF 滚动器，但“空格守卫”还是要装：否则按空格暂停时
-    # 浏览器自己也会把页面往下翻一屏（见 browser_core._space_guard）
-    _smooth_install(page)
-    _space_guard(page, True)
+    # 浏览器自己也会把页面往下翻一屏（见 browser_core._arm_space）
+    _arm_space(page, cfg)
     try:
         while done < distance:
             if ctl.stopped:
@@ -969,7 +1022,7 @@ def _scroll_distance_wheel(page, cfg: Config, ctl: Controller, distance: int) ->
             if not ctl.sleep(tick):
                 return
     finally:
-        _space_guard(page, False)        # 滚完把空格还给浏览器
+        _arm_space(page, cfg)            # 滚完按热键开关恢复，不当成“还给浏览器”
 
 
 # --------------------------------------------------------------------------- #
@@ -1134,19 +1187,24 @@ class SideScroller:
         self.page = page
         self.cfg = cfg
         self.speed = self.ctl.speed_or(cfg.speed)
-        _to_top(page)
+        start_y = _scroll_y(page)
+        bottom = _bottom_gap(page)
+        if bottom is not None and start_y >= bottom - 4:
+            self.log("旁路滚动：这页已经在最底部，可能没东西可滚（想从头看先手动滚上去）")
         self.state = "arming"
-        self.arm_at = time.time() + 0.25          # 回到顶部后给排版一点时间
+        # 不回顶部了，就不用再等排版：下一个空档（≤50ms）直接起步
+        self.arm_at = time.time()
         try:
             name = str(page.title() or "").strip()
         except Exception:                          # noqa: BLE001
             name = ""
-        self.log(f"旁路滚动：{name or '你看的那页'} —— 回到顶部，按 {self.speed}px/s 再滚一遍"
-                 "（下载不停，暂停 / 调速立刻生效）")
+        self.log(f"旁路滚动：{name or '你看的那页'} —— 从当前位置 {int(start_y)}px 按 "
+                 f"{self.speed}px/s 往下滚（不回顶部；下载不停，暂停 / 调速立刻生效）")
 
     def _finish(self, msg: str) -> None:
         if self.page is not None:
             _smooth_stop(self.page)
+            _arm_space(self.page, self.cfg)   # 守卫按热键开关留着，不还给浏览器
         self.state = "done"
         self.ctl.side_active = False
         self.log(msg)
@@ -1201,7 +1259,8 @@ def _run_job_body(ctx, page, cfg: Config, log, ctl: Controller, headless: bool):
     if cfg.page_mode == "merge":
         merge.run_merge(page, ctx, cfg, ctl, log)
         # set_content 换掉了整份文档，监听器跟着旧文档一起没了，这里补一份
-        _mute_menu(page, cfg)
+        # （空格守卫尤其要紧：合并完的第一次“按空格开始滚”就靠它别翻那一屏）
+        _prep_page(page, cfg)
         if not ctl.stopped:
             log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；"
                 "要下一篇就点“开始”（新标签页打开，这页留着）")
@@ -1314,6 +1373,40 @@ def _mute_menu(page, cfg: Config) -> None:
         _install_ctx_menu(page)
 
 
+def _prep_page(page, cfg: Config) -> None:
+    """接管一个页面后要装的东西：右键不弹菜单 + 空格归工具。
+
+    **空格必须在用户按下之前就装好**：空格同时是“滚动 / 暂停”的热键，浏览器又把它
+    当“向下翻一屏”。等任务真的开滚才装（以前的 `_scroll_through` 里装）已经晚了——
+    “合并完第一次按空格开始滚”那一下，浏览器先把页面翻了一屏，才开始滚（见
+    `browser_core._arm_space`）。所以每个拿到手的页面（新标签页、翻到下一层的文档、
+    `set_content` 之后的合并页）都在这里补一份。
+    """
+    _mute_menu(page, cfg)
+    _arm_space(page, cfg)
+
+
+def _prep_pages(ctx, cfg: Config) -> None:
+    """窗口里已有的标签页全装一遍（用户随时可能切到别的页去按空格）。
+
+    除了逐页装，还要把守卫挂到**上下文**上（`_space_ctx_script`）：用户自己新开的
+    标签页不在 `ctx.pages` 里的时候也有守卫，不然那一页按空格就是原生翻屏。
+    """
+    try:
+        _space_ctx_script(ctx, bool(getattr(cfg, "space_pause", True)))
+    except Exception:                              # noqa: BLE001
+        pass
+    try:
+        pages = list(ctx.pages)
+    except Exception:                              # noqa: BLE001
+        return
+    for page in pages:
+        try:
+            _prep_page(page, cfg)
+        except Exception:                          # noqa: BLE001 —— 关掉的标签页不算事
+            pass
+
+
 class BrowserSession:
     """一个进程里只保留一个浏览器窗口，后续任务都复用它。
 
@@ -1354,13 +1447,33 @@ class BrowserSession:
         return self._thread
 
     def submit(self, cfg: Config, ctl: Controller, headless: bool = False,
-               rescroll: bool = False) -> None:
+               rescroll: bool = False, arm_only: bool = False) -> None:
         """排一个任务进去；浏览器线程还没起来就先起来。
 
         rescroll=True：不在新页面里重跑流程，只把窗口里当前那页再滚一遍。
+        arm_only=True：不跑任务，只把“空格归工具”按 cfg 推到窗口里所有页面
+        （界面上那个热键开关一改就调；这时 ctl 可以是 None）。
         """
         self._ensure_thread()
-        self._jobs.put((cfg, ctl, headless, rescroll))
+        self._jobs.put((cfg, ctl, headless, rescroll, arm_only))
+
+    def arm_space(self, cfg: Config) -> None:
+        """界面线程用：把空格热键状态推到窗口里已有的页面（没有窗口就什么都不做）。"""
+        self.submit(cfg, None, arm_only=True)
+
+    def _sync_space_guard(self, cfg: Config) -> None:
+        """浏览器线程用：按 cfg.space_pause 把每一页的空格守卫拨到位。
+
+        界面上“空格即暂停”一改就调；窗口里没有浏览器时什么都不做（下次开页由
+        `_prep_page` 按当时的配置装）。
+        """
+        if not self._alive():
+            return
+        for page in list(self._ctx.pages):
+            try:
+                _arm_space(page, cfg)
+            except Exception:                          # noqa: BLE001
+                pass
 
     def shutdown(self, timeout: float = 4.0) -> None:
         """关掉程序时用：让线程收尾。
@@ -1391,7 +1504,8 @@ class BrowserSession:
                 job = self._jobs.get()
                 if job is None:
                     return
-                job[1].mark_done()
+                if job[1] is not None:
+                    job[1].mark_done()
                 self._on_finish("无法启动浏览器")
             return
 
@@ -1401,7 +1515,22 @@ class BrowserSession:
                 job = self._jobs.get()
                 if job is None:
                     break
-                cfg, ctl, headless, rescroll = job
+                cfg, ctl, headless, rescroll, arm_only = job
+                if arm_only:
+                    # 只推“空格归工具”，不跑任务、不动界面状态（改热键开关 / 开机时用）
+                    try:
+                        if self._alive():
+                            self._sync_space_guard(cfg)
+                        else:
+                            # 桌面上还开着上次的窗口就接管过来装守卫（不新起进程、不新开
+                            # 标签页、不动 Cookie）；没有窗口就什么都不做。
+                            self._attach_existing(cfg)
+                    except Exception as exc:                  # noqa: BLE001
+                        detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+                        self._log(f"空格热键同步失败：{exc.__class__.__name__}: {detail}")
+                    if ctl is not None:
+                        ctl.mark_done()
+                    continue
                 msg = "完成"
                 can_rescroll = False
                 try:
@@ -1464,7 +1593,10 @@ class BrowserSession:
         self._browser, self._ctx, self._owned = browser, ctx, False
         self._key = self._key_for(cfg, False)
         # 只接管，不动 Cookie：滚一遍不该把登录态清掉
-        self._log("接上桌面上还开着的浏览器窗口（没新开窗口），滚的是里面正在看的那页")
+        self._log("接上桌面上还开着的浏览器窗口（没新开窗口、没动 Cookie）")
+        # 刚接下来就先把“空格归工具”装到每一页上：不然接管后的第一下空格还是会被
+        # 浏览器当成“向下翻一屏”（见 _prep_page）
+        _prep_pages(ctx, cfg)
         return self._alive()
 
     def _rescroll_job(self, cfg: Config, ctl: Controller) -> str:
@@ -1478,7 +1610,10 @@ class BrowserSession:
             self._log("窗口里没有可滚的页面（标签页都关了），先在浏览器里打开一个网页")
             return "没有可滚的页面"
         self._page = page          # 记住这次滚的是哪页，下次认不出前台时还有得退
-        _mute_menu(page, cfg)      # 用户正看的这页（可能是自己手开的标签页）也装上
+        # 装守卫**之前**先念一遍现场：这一行是排查“按空格翻了一屏”的唯一凭据——
+        # 滚动器无 / 守卫关 / 监听无，跟“三样都正常却还是跳”是完全不同的两个毛病
+        self._log("空格守卫现场（按下空格、还没装）：" + _space_state_text(_space_state(page)))
+        _prep_page(page, cfg)      # 用户正看的这页（可能是自己手开的标签页）也装上
         try:
             where = (page.url or "").strip()
         except Exception:
@@ -1511,6 +1646,14 @@ class BrowserSession:
         except Exception:
             return False
 
+    def is_connected(self) -> bool:
+        """连着一个窗口没有（纯 Python 判断，任何线程都能调）。
+
+        看护线程（`App._guard_keeper`）每 3 秒问一次，不能让它去碰 `_alive()`——
+        那个要读 `ctx.pages`，是浏览器线程的 Playwright 对象，跨线程调不安全。
+        """
+        return self._ctx is not None
+
     def _drop_browser(self, reason: str) -> None:
         if self._ctx is None and self._browser is None:
             return
@@ -1526,6 +1669,17 @@ class BrowserSession:
         """
         if hard:
             self._quit_browser()
+        # 程序要放手了：把“空格归工具”还给浏览器。窗口留在桌面上给人继续用，
+        # 那页的空格得能正常翻页（没人再管之后按空格 = 我们的热键了）
+        if self._ctx is not None:
+            try:
+                for page in list(self._ctx.pages):
+                    try:
+                        _space_guard(page, False)
+                    except Exception:              # noqa: BLE001
+                        pass
+            except Exception:                      # noqa: BLE001
+                pass
         try:
             if self._browser is not None:
                 self._browser.close()      # CDP 接管的浏览器：这一步只是断开，不关窗口
@@ -1583,7 +1737,7 @@ class BrowserSession:
             else:
                 page = _pick_page(self._ctx)
             self._page = page
-            _mute_menu(page, cfg)          # 这个窗口里新开的页：右键不弹菜单
+            _prep_pages(self._ctx, cfg)    # 窗口里已有的页：右键不弹菜单 + 空格归工具
             return page
 
         # 复用同一个窗口：新开一个标签页，上一篇留着不动（可以回头对照）。
@@ -1604,7 +1758,8 @@ class BrowserSession:
                 self._ctx.clear_cookies()
             except Exception:
                 pass
-        _mute_menu(page, cfg)
+        _prep_page(page, cfg)
+        _prep_pages(self._ctx, cfg)     # 后台留着的旧标签页也一样（切过去按空格同样不翻页）
         return page
 
     def _keep_old(self, old) -> None:
@@ -1653,8 +1808,12 @@ class App:
         self._slow_key = KeyWatcher(self.VK_LEFT, self.ARROW_GAP)
         self._fast_key = KeyWatcher(self.VK_RIGHT, self.ARROW_GAP)
         self._keys_after = None          # 全局按键轮询的 after id（关窗口前要取消）
+        self._space_warn_at = 0.0        # 空格被前台判定挡掉时提示的限频时间戳
         self._rc_warn_at = 0.0           # 右键“任务在跑”提示的限频时间戳
         self._rc_busy = False            # 右键那一下还没走完（挡住 messagebox 里的重入）
+        # 空格守卫看护（见 _guard_keeper）：纯数据，跨线程读安全
+        self._want_guard = bool(self.cfg.space_pause)
+        self._closing = False            # 关窗口了没：看护线程看到它就收工
 
         root.title("自动翻页滚动")
         root.minsize(560, 460)
@@ -1788,7 +1947,8 @@ class App:
             self.vars["right_click_start"].set(False)
         # 全局空格：在任何地方按空格 = 暂停 / 继续滚动
         self.space_box = ttk.Checkbutton(
-            keys_bar, text="空格即暂停", variable=self.vars["space_pause"]
+            keys_bar, text="空格即暂停", variable=self.vars["space_pause"],
+            command=self._on_space_toggle
         )
         self.space_box.pack(side="left", padx=(0, 8))
         if not self._space.available:
@@ -1956,23 +2116,48 @@ class App:
             self.status.set("就绪")
 
     # ---------------------------- 开机探窗口 ---------------------------- #
+    GUARD_POLL_S = 3.0          # 看护间隔：只读问一句“窗口在不在”，1ms 的本地 HTTP
+
     def _probe_existing(self) -> None:
-        """开机轻量问一句“上次那个浏览器窗口还在吗、里面还有页面吗”。
+        """开机问一句“上次那个浏览器窗口还在吗”，然后留个看护盯着它出现。
 
-        只查 CDP 的 HTTP 接口，不接管浏览器、不新起窗口；这里只是把结果写进日志，
-        让人一眼看到“点开始会复用它，不会另开一个”。
+        只查 CDP 的 HTTP 接口，不新起窗口；探到就顺手把空格守卫装上（只接管、不新开
+        标签页、不动 Cookie）。不装的话，“程序刚打开、还没点过任何按钮”的第一下空格
+        照样会被浏览器当成翻页——装守卫和按键同时到，装不赢。
+
+        看护是给“程序先开、浏览器后开”准备的：窗口一出现（或者被手动关掉又重开），
+        3 秒内就会被接管装好守卫，用户按下空格之前它已经在页面里了。
         """
+        threading.Thread(target=self._guard_keeper, name="guard-keeper", daemon=True).start()
 
-        def work() -> None:
+    def _arm_guard_once(self) -> bool:
+        """探一次窗口：在、而且还没接管、热键还开着 → 接管装守卫。装上了返回 True。
+
+        单独拎出来是为了能直接测（`_guard_keeper` 只是把它按 3 秒一次循环）。
+        """
+        if not self._want_guard or self.session.is_connected():
+            return False
+        try:
+            count = existing_page_count()
+        except Exception:                          # noqa: BLE001
+            return False
+        if count <= 0:
+            return False
+        self.log(f"桌面上开着浏览器窗口（{count} 个网页）：接管过来装空格守卫（不新开标签页）")
+        try:
+            self.session.arm_space(replace(self.cfg, space_pause=True))
+        except Exception:                          # noqa: BLE001 —— 装不上不影响开机
+            return False
+        return True
+
+    def _guard_keeper(self) -> None:
+        """每 3 秒探一次，直到关窗口为止（daemon 线程，随程序退出）。"""
+        while not self._closing:
             try:
-                count = existing_page_count()
-            except Exception:
-                count = 0
-            if count > 0:
-                self.log(f"桌面上还开着上次的浏览器窗口（{count} 个网页）："
-                         "点“开始”会复用它，不另开窗口")
-
-        threading.Thread(target=work, name="probe-window", daemon=True).start()
+                self._arm_guard_once()
+            except Exception:                      # noqa: BLE001 —— 看护绝不能把程序带崩
+                pass
+            time.sleep(self.GUARD_POLL_S)
 
     # ---------------------------- 日志 ---------------------------- #
     def log(self, text: str) -> None:
@@ -2055,13 +2240,86 @@ class App:
     def _on_space(self) -> None:
         """空格 = 滚动 / 暂停（和按钮完全同一条路：没在滚就先滚起来，在滚就定住）。
 
-        没在跑的时候**保持安静**：全局空格必然会在别处打字时被按到，往日志里刷
-        “现在没任务”只会污染日志，而这时用户本来也不在看这个窗口。这里也顺手挡住了
-        “没任务时一按空格就开滚”——那个只有点按钮才会发生。
+        **没在跑的时候**只放行两种“你确实在看图”的场景，其余保持安静——全局空格
+        是系统级轮询，在任何程序里打字都会命中，随便放行就等于“在记事本里打个空格，
+        浏览器自己滚起来”：
+
+        - 工具窗口在前台、焦点不在输入框 → 放行（和点 `[滚动]` 一样）；
+        - 浏览器在前台 → 放行（看图时人就在浏览器里按空格，工具窗口在后台）。
+
+        有任务在跑时不受限制：那时空格只是暂停 / 继续，误触最多停一下。
+
+        被挡住的那两种情况的**都要在日志里说一句**：不写日志的话，“按了空格什么都
+        没发生、页面却翻了一屏”就分不清是守卫没装好，还是这一下根本没进热键。
         """
         if not self._running():
-            return
+            if self._app_in_front():
+                if self._typing_focus():
+                    self._space_miss("焦点在本工具的输入框里（那里空格是打字）")
+                    return             # 在网址栏里打空格，那是打字，不是热键
+            elif not self._browser_in_front():
+                _, exe = _foreground_owner()
+                self._space_miss("当前前台是「%s」，既不是浏览器也不是本工具"
+                                 % (exe or "认不出的程序"))
+                return                 # 记事本 / 微信 / 别的地方，别凭空把浏览器滚起来
         self.toggle_pause()
+
+    def _space_miss(self, why: str) -> None:
+        """空格这一下没进热键，记一行（限频 2 秒，连按两下不刷屏）。"""
+        now = time.monotonic()
+        if now - self._space_warn_at < 2.0:
+            return
+        self._space_warn_at = now
+        self.log("空格没生效：%s——这次不算（把浏览器窗口点到前台再按一次）" % why)
+
+    def _on_space_toggle(self) -> None:
+        """“空格即暂停”勾上 / 取消：立刻推到窗口里已有的页面。
+
+        空格守卫是装在页面里的（`browser_core._arm_space`）。不推的话：取消勾选后
+        那几页的空格还被我们拦着——浏览器里按空格不翻页；勾上又得等下一次开滚才生效。
+        所以开关一动就同步一次（没有浏览器窗口时是空操作）。
+
+        这里不走 `_read_config`：网址 / 速度正打到一半时报错弹窗太吵，热键只关心那一个
+        布尔值，其余字段沿用上次的配置。
+        """
+        try:
+            cfg = replace(self.cfg, space_pause=bool(self.vars["space_pause"].get()))
+        except Exception:                      # noqa: BLE001
+            return
+        self._want_guard = cfg.space_pause     # 看护线程据此决定要不要去接管窗口
+        self.session.arm_space(cfg)
+        self.log("空格热键：%s（已在窗口里的页面上生效）"
+                 % ("开——页面里的空格归工具，浏览器不再自己翻页"
+                    if cfg.space_pause else "关——空格还给浏览器当翻页"))
+
+    def _app_in_front(self) -> bool:
+        """本程序的窗口是不是当前前台窗口（只看进程，不认具体哪个子窗口）。"""
+        return _foreground_owner()[0]
+
+    def _browser_in_front(self) -> bool:
+        """当前前台窗口是不是浏览器。
+
+        看图的时候人是在浏览器里按空格的，工具窗口在后台——这时也放行，不然
+        “先滚动后暂停”这条只在点过工具窗口之后才成立。
+        """
+        mine, exe = _foreground_owner()
+        return (not mine) and exe in BROWSER_EXES
+
+    def _typing_focus(self) -> bool:
+        """焦点是不是在输入框里（网址 / 选择器 / 下拉框）——那儿打空格是打字，不是热键。
+
+        日志框（Text，disabled）不算：它收不到字符，空格在里面本来就该照常管滚动。
+        """
+        try:
+            widget = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            return False
+        if widget is None:
+            return False
+        try:
+            return widget.winfo_class() in ("Entry", "TEntry", "TCombobox")
+        except tk.TclError:
+            return False
 
     def _on_right_click(self) -> None:
         """右键命中 = 点一下“开始”。
@@ -2245,7 +2503,7 @@ class App:
         self.start_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self._sync_scroll_btn(force=True)
-        self.log("滚动：滚当前正在看的标签页，回到顶部按当前速度再滚一遍（不重新抓取、不重新合并）")
+        self.log("滚动：从当前位置往下滚你看的那个标签页（不回顶部；不重新抓取、不重新合并）")
         self.session.submit(cfg, self.ctl, rescroll=True)
 
     def _rescroll_beside(self) -> None:
@@ -2334,6 +2592,7 @@ class App:
         self.stop_btn.configure(state="disabled")
 
     def on_close(self) -> None:
+        self._closing = True                    # 先停看护：别再往浏览器里塞活
         if self._drain_after is not None:
             try:
                 self.root.after_cancel(self._drain_after)
@@ -2373,7 +2632,53 @@ def _fatal(detail: str) -> None:
         print(detail)
 
 
+_MUTEX_NAME = "AutoNextPage_SingleInstance"
+_mutex_handle = None
+
+
+def _claim_single_instance() -> bool:
+    """同一台电脑只留一个窗口。
+
+    两个实例同时开着是很坑的：两边各自轮询同一套全局热键（按一下空格两个都动）、
+    各自连同一个浏览器会话，界面上看不出是谁在动——“明明改了却没变化”有一半
+    是这么来的。用命名互斥量判一下，进程一退就自动释放，崩了也不会卡住下次启动。
+    """
+    global _mutex_handle
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:                              # noqa: BLE001 —— 非 Windows 直接放行
+        return True
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        handle = k32.CreateMutexW(None, False, _MUTEX_NAME)
+        if not handle:
+            return True                            # 拿不到互斥量：宁可放行，别把人挡在外面
+        if k32.GetLastError() == 183:              # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(handle)
+            return False
+        _mutex_handle = handle                     # 进程活着就一直握着，退出自动释放
+        return True
+    except Exception:                              # noqa: BLE001
+        return True
+
+
+def _already_running() -> None:
+    text = ("“自动翻页滚动”已经开着了。\n\n"
+            "同时开两个会抢同一套快捷键（按一下空格两边都动），也会抢同一个浏览器窗口，\n"
+            "看着就像“改了没生效”。请用已经开着的那个窗口。")
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, "自动翻页滚动", 0x40)
+    except Exception:
+        print(text)
+
+
 def main() -> None:
+    if not _claim_single_instance():
+        _already_running()
+        return
     try:
         root = tk.Tk()
         try:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -119,57 +120,77 @@ def _scroll_y(page) -> float:
 AUTOSCROLL_JS = r"""
 () => {
   const KEY = '__autoScroll';
-  if (window[KEY] && window[KEY].version === 4) return true;
-  const S = window[KEY] = {
-    version: 4, running: false, paused: false, speed: 500,
-    acc: 0, last: 0, raf: 0, limit: 0, startY: 0, frames: 0, guard: false
-  };
-  const frame = (now) => {
-    if (!S.running) { S.raf = 0; return; }
-    S.frames += 1;
-    const dt = Math.min(0.25, Math.max(0, (now - S.last) / 1000));
-    S.last = now;
-    if (S.paused) { S.raf = requestAnimationFrame(frame); return; }
-    S.acc += S.speed * dt;
-    const whole = Math.floor(S.acc);
-    if (whole <= 0) { S.raf = requestAnimationFrame(frame); return; }
-    S.acc -= whole;
-    const here = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
-    let step = whole;
-    if (S.limit > 0) step = Math.max(0, Math.min(step, S.limit - (here - S.startY)));
-    if (step > 0) {
-      window.scrollTo({top: here + step, left: window.scrollX || 0, behavior: 'instant'});
-    }
-    if (S.limit > 0 && here + step - S.startY >= S.limit) { S.running = false; S.raf = 0; return; }
-    S.raf = requestAnimationFrame(frame);
-  };
-  S.start = (speed, limit) => {
-    S.speed = Math.max(1, Number(speed) || 1);
-    S.limit = Math.max(0, Number(limit) || 0);
-    S.startY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
-    S.acc = 0;
-    S.paused = false;
-    S.frames = 0;
-    S.last = performance.now();
-    if (!S.running) { S.running = true; S.raf = requestAnimationFrame(frame); }
-  };
-  S.stop = () => { S.running = false; };
-  // 空格是“暂停 / 继续”的全局快捷键，但浏览器把空格当“向下翻一屏”：不拦的话，
-  // 按一下暂停，页面同时往下跳一屏。只在自动滚动期间（S.guard）吞掉这次 keydown，
-  // 滚完 `_smooth_stop` 会把 guard 还回 false，空格恢复成正常翻页。
-  // 输入框 / 文本域 / 可编辑区里不拦——那里空格是打字。
-  if (!window.__autoScrollSpaceGuard) {
-    window.__autoScrollSpaceGuard = true;
-    window.addEventListener('keydown', (e) => {
-      const G = window[KEY];
-      if (!G || !(G.guard || G.running)) return;
-      if (!(e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.keyCode === 32)) return;
-      const t = e.target;
-      const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
-      e.preventDefault();
-    }, true);
+  let S = window[KEY];
+  if (!S || S.version !== 5) {
+    S = window[KEY] = {
+      version: 5, running: false, paused: false, speed: 500,
+      acc: 0, last: 0, raf: 0, limit: 0, startY: 0, frames: 0, guard: false
+    };
+    const frame = (now) => {
+      if (!S.running) { S.raf = 0; return; }
+      S.frames += 1;
+      const dt = Math.min(0.25, Math.max(0, (now - S.last) / 1000));
+      S.last = now;
+      if (S.paused) { S.raf = requestAnimationFrame(frame); return; }
+      S.acc += S.speed * dt;
+      const whole = Math.floor(S.acc);
+      if (whole <= 0) { S.raf = requestAnimationFrame(frame); return; }
+      S.acc -= whole;
+      const here = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+      let step = whole;
+      if (S.limit > 0) step = Math.max(0, Math.min(step, S.limit - (here - S.startY)));
+      if (step > 0) {
+        window.scrollTo({top: here + step, left: window.scrollX || 0, behavior: 'instant'});
+      }
+      if (S.limit > 0 && here + step - S.startY >= S.limit) { S.running = false; S.raf = 0; return; }
+      S.raf = requestAnimationFrame(frame);
+    };
+    S.start = (speed, limit) => {
+      S.speed = Math.max(1, Number(speed) || 1);
+      S.limit = Math.max(0, Number(limit) || 0);
+      S.startY = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+      S.acc = 0;
+      S.paused = false;
+      S.frames = 0;
+      S.last = performance.now();
+      if (!S.running) { S.running = true; S.raf = requestAnimationFrame(frame); }
+    };
+    S.stop = () => { S.running = false; };
   }
+  // 空格是“暂停 / 继续”的全局快捷键，浏览器又把它当“向下翻一屏”：不拦的话，按一下
+  // 暂停页面同时跳一屏。拦在 keydown 捕获阶段，输入框 / 文本域 / 可编辑区里放行
+  // （那里空格是打字）。
+  //
+  // **每次都先摘再挂，不靠“装过没有”的标记**：合并页是 set_content 出来的，它走
+  // document.open() —— 浏览器会把挂在 window / document 上的监听器全摘掉，可是
+  // Document 和 Window 对象都还是原来那个，标记变量一个都没少。以前按标记判断，
+  // 于是合并页再也补不回监听器（现场读出来“滚动器=有 守卫=开 监听=有”，按空格
+  // 照样翻一屏）。先 remove 再 add，不管监听器还在不在，挂完之后都恰好只有一个。
+  const onKey = (e) => {
+    const G = window[KEY];
+    if (!G || !(G.guard || G.running)) return;
+    if (!(e.code === 'Space' || e.key === ' ' || e.key === 'Spacebar' || e.keyCode === 32)) return;
+    const t = e.target;
+    const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+    e.preventDefault();
+  };
+  if (window.__autoScrollKeyHandler) {
+    try { window.removeEventListener('keydown', window.__autoScrollKeyHandler, true); } catch (e) {}
+  }
+  window.__autoScrollKeyHandler = onKey;
+  window.addEventListener('keydown', onKey, true);
+  window.__autoScrollSpaceGuard = true;
+  // 诊断用标记挂在 <html> 上：换文档时这个元素是新的，标记跟着没了——`_space_state`
+  // 才能说实话（挂在 document / window 上会跟着旧对象一起活下来，骗人）。init script
+  // 跑在解析开始之前，那时 <html> 可能还没建出来，就等文档解析出根节点再补。
+  const mark = () => {
+    if (document.documentElement) document.documentElement.__autoScrollGuard = true;
+  };
+  if (!document.documentElement) {
+    document.addEventListener('DOMContentLoaded', mark, {once: true});
+  }
+  mark();
   return true;
 }
 """
@@ -184,10 +205,17 @@ def _smooth_install(page) -> bool:
 
 
 def _smooth_start(page, speed: int, limit: int = 0) -> bool:
+    """开始滚。先把上一次可能残留的帧停干净。
+
+    `document.open()`（合并页 `set_content`）会把旧文档排的 requestAnimationFrame 掐掉，
+    但 `S.running` 还是 true——不先复位，`start()` 见 running 为真就不再排帧，
+    表现是“按空格该滚了，页面一动不动”。
+    """
     try:
         page.evaluate(
             "([s, l]) => { const S = window.__autoScroll; if (!S) return false;"
-            " S.guard = true; S.start(s, l); return true; }",
+            " S.running = false; if (S.raf) { try { cancelAnimationFrame(S.raf); } catch (e) {} }"
+            " S.raf = 0; S.guard = true; S.start(s, l); return true; }",
             [max(1, int(speed)), max(0, int(limit))]
         )
         return True
@@ -210,22 +238,26 @@ def _smooth_set(page, speed: int | None = None, paused: bool | None = None) -> N
 
 
 def _smooth_stop(page) -> None:
+    """只停页面里的 rAF，**不碰空格守卫**。
+
+    以前这里顺手把 guard 一起关掉（“滚完把空格还给浏览器”），于是滚完到下一次开滚
+    之间按空格，浏览器又自己把页面翻一屏。守卫现在是“页面模式”，归 `_arm_space`
+    和界面上那个热键开关管，滚动停下来不再动它。
+    """
     try:
-        page.evaluate("() => { const S = window.__autoScroll; if (S) { S.guard = false; S.stop(); } }")
+        page.evaluate("() => { const S = window.__autoScroll; if (S) S.stop(); }")
     except Exception:
         pass
 
 
 def _space_guard(page, on: bool) -> bool:
-    """开关页面里的“空格守卫”：滚动期间把空格从浏览器手里抢过来。
+    """开关页面里的“空格守卫”：热键管着这一页的时候，把空格从浏览器手里抢过来。
 
     浏览器自己把空格当“向下翻一屏”，而空格又是我们的暂停 / 继续——不拦的话，
     按一下暂停，页面同时往下跳一屏，暂停的位置就丢了。守卫本身装在
     `AUTOSCROLL_JS` 里（keydown 捕获阶段 `preventDefault`），这里只切开关：
 
-    - 自动滚动期间开（`_smooth_start` 会自动开；滚轮模式没有 `_smooth_start`，
-      由调用方显式开）；
-    - 滚完 / 停止立刻关（`_smooth_stop` 会自动关），之后空格还是正常的翻页；
+    - 接管一页就开着（`_arm_space`，见下面为什么不能只在滚动时开）；
     - 输入框 / 文本域 / contenteditable 里守卫不拦——那里空格是打字。
 
     页面里没装过滚动器（或拿不到）时返回 False，调用方可以当没这回事。
@@ -238,6 +270,114 @@ def _space_guard(page, on: bool) -> bool:
         ))
     except Exception:
         return False
+
+
+# 每个浏览器上下文挂过的 init script 是“开”还是“关”（同状态不重复挂；来回切开关时
+# 补挂一份新的，按注册顺序后挂的生效——Playwright 也没有拆 init script 的接口）
+_SPACE_CTX_STATE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+# 装滚动器 + 按开关拨 guard。init script 里写死的是**挂的时候**那个开关值。
+_SPACE_GUARD_JS = ("(" + AUTOSCROLL_JS + ")();"
+                   " if (window.__autoScroll) window.__autoScroll.guard = %s;")
+
+
+def _space_ctx_script(ctx, on: bool = True) -> None:
+    """把空格守卫挂到**整个浏览器上下文**上：以后任何新文档一起来就带着守卫。
+
+    为什么不能只挂“工具碰过的页”：图集是一篇一篇看的，用户经常自己在浏览器里新开
+    一个标签页 / 点开一个链接——那一页工具从没碰过，守卫自然没有，按空格就是浏览器
+    原生“向下翻一屏”。用户看到的“第一下、第二下、任何一下都拦不到”就是这么来的。
+    `ctx.add_init_script` 覆盖“在这个上下文里创建 / 导航的每个文档”，自己开的标签页
+    也算，于是守卫和页面之间不再有时间差。
+
+    script 里写死的是挂的时候那个开关值：热键关掉时补挂一份 `guard = false` 的，
+    否则换文档后新文档又把空格扣住，浏览器里翻不了页。
+    """
+    if ctx is None:
+        return
+    try:
+        if _SPACE_CTX_STATE.get(ctx) is on:
+            return
+    except TypeError:                  # 上下文对象不能被弱引用：退回“每次都挂一份”
+        pass
+    try:
+        ctx.add_init_script(_SPACE_GUARD_JS % ("true" if on else "false"))
+    except Exception:
+        return
+    try:
+        _SPACE_CTX_STATE[ctx] = on
+    except TypeError:
+        pass
+
+
+def _space_state(page) -> dict:
+    """读一页的“空格守卫现场”：滚动器在不在、守卫开没开、监听器挂没挂、滚到哪了。
+
+    只给日志用。排查“按空格没拦住”时，这一行能分清到底是哪一种：
+
+    - `scroller=False`：这一页根本没装过守卫（工具没碰过它，或者刚换过文档）；
+    - `guard=False`：装了但开关是关的（热键被关掉 / init script 挂的是 false 那份）；
+    - `listener=False`：这份文档里监听器没挂上（`document.open` 换过文档就会这样，
+      补一次 `_arm_space` 才回来——**标记挂在 <html> 上，别信 window / document
+      上那种标记**：换文档时 Document 和 Window 对象都是原来那个，标记会活下来骗人）；
+    - 三样都正常却还是跳了：那说明浏览器处理这次按键的时机早于页面脚本。
+
+    读不到（页面正在跳转 / 已经关了）就返回空字典，调用方当没这回事。
+    """
+    try:
+        out = page.evaluate(
+            "() => { const S = window.__autoScroll;"
+            " let y = 0, h = 0;"
+            " try { y = Math.round(window.scrollY);"
+            "       h = Math.round(document.documentElement.scrollHeight || 0); } catch (e) {}"
+            " return { scroller: !!S, guard: !!(S && S.guard),"
+            "          listener: !!(document.documentElement &&"
+            "                        document.documentElement.__autoScrollGuard),"
+            "          y: y, h: h }; }"
+        )
+        return out if isinstance(out, dict) else {}
+    except Exception:
+        return {}
+
+
+def _space_state_text(st: dict) -> str:
+    """把 `_space_state` 的结果压成一行中文（日志里一行看得完）。"""
+    if not st:
+        return "读不到（页面可能正在跳转，或者已经关了）"
+    return "滚动器=%s 守卫=%s 监听=%s scrollY=%s/%s" % (
+        "有" if st.get("scroller") else "无",
+        "开" if st.get("guard") else "关",
+        "有" if st.get("listener") else "无",
+        st.get("y", "?"),
+        st.get("h", "?"),
+    )
+
+
+def _arm_space(page, cfg) -> bool:
+    """按配置把“空格归工具”这个**页面状态**对齐到某一页。
+
+    以前守卫只在“正在滚”的时候开，滚完就关——于是“下一页要按空格启动滚动”这类
+    动作，空格同时被浏览器当成“向下翻一屏”，页面先跳一屏才开始滚（第一次滚、
+    合并完第一次按空格都是这个毛病）。守卫装的时机比按空格完不可能早，所以改成
+    接管一页就装、一直装着，只有热键关掉时才还给浏览器。
+
+    - `cfg.space_pause=True`：装上滚动器（守卫长在 `AUTOSCROLL_JS` 里）并把开关打
+      开。合并页 `set_content` 换了整份文档以后要重新调一次，监听器才会跟着回来。
+    - `cfg.space_pause=False`：空格不归工具管，还给浏览器当翻页（只关开关，不拆监听器）。
+
+    页面拿不到 / 装不上时返回 False，调用方不用当回事。
+    """
+    if page is None:
+        return False
+    on = bool(getattr(cfg, "space_pause", True))
+    if on:
+        _smooth_install(page)          # 守卫本身长在 AUTOSCROLL_JS 里（当前文档）
+    try:
+        ctx = page.context            # 挂到上下文上：用户自己新开的标签页也算
+    except Exception:
+        ctx = None
+    _space_ctx_script(ctx, on)
+    return _space_guard(page, on)
 
 
 # --------------------------------------------------------------------------- #
@@ -539,7 +679,7 @@ def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float 
     # 在长图上看起来就像图片在抖；而合并页是本地文档，rAF 逐帧推进一定可用。
     merged = _is_merged_page(page)
     installed = _smooth_install(page)          # 顺带装上“空格守卫”（滚轮模式只用到它）
-    _space_guard(page, True)
+    _arm_space(page, cfg)                      # 热键开着就先拦住空格，滚完也不还回去
     try:
         if (merged or _use_smooth(cfg)) and installed:
             if merged and not _use_smooth(cfg):
@@ -550,8 +690,9 @@ def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float 
             _scroll_through_wheel(page, cfg, ctl, log, max_minutes, follow_pending,
                                   pending_budget, no_progress)
     finally:
-        # 滚完 / 停止后把空格还给浏览器：之后按空格还是正常的翻页
-        _space_guard(page, False)
+        # 滚完只把守卫恢复成“热键开关该有的样子”，不是一律撤掉：下一按空格要是
+        # “接着滚 / 重新滚”，这一下不能再被浏览器当成翻页（见 _arm_space）。
+        _arm_space(page, cfg)
 
 
 def _bottom_gap(page):
