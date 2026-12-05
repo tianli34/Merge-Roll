@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import queue
@@ -122,6 +123,7 @@ class Config:
     keep_login: bool = True
     reset_top: bool = True
     auto_next: bool = False      # 勾上后点“开始”先把网址里的文章编号 +1 再打开，即每次开始就是下一篇
+    auto_merge_next: bool = True     # 合并下载完、且窗口里标签页 < AUTO_NEXT_MAX_TABS 时，自动接着开下一篇
     right_click_start: bool = True   # 全局鼠标右键 = 点“开始”
     space_pause: bool = True         # 全局空格 = 暂停 / 继续滚动
     arrow_speed: bool = True         # 全局 ← / → = 减速 / 加速一档（在浏览器里按也算，见 RightClickWatcher）
@@ -1526,6 +1528,26 @@ def _prep_pages(ctx, cfg: Config) -> None:
             pass
 
 
+def _callback_takes_tabs(fn) -> bool:
+    """这个收尾回调能不能收第三个参数（标签页数）。
+
+    任务收尾时会多报一个“窗口里还有几个标签页”，给合并下完自动续篇用。诊断脚本里
+    的回调还是老的两参写法（`lambda m, c: ...`），所以先问一下签名再决定怎么调——
+    不然一个诊断脚本就能把浏览器线程打成异常。
+    """
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except Exception:                          # noqa: BLE001 —— 内建 / 拿不到签名：按新写法试
+        return True
+    count = 0
+    for p in params:
+        if p.kind is p.VAR_POSITIONAL:          # `lambda *a: ...` 吃几个都行
+            return True
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            count += 1
+    return count >= 3
+
+
 class BrowserSession:
     """一个进程里只保留一个浏览器窗口，后续任务都复用它。
 
@@ -1547,7 +1569,8 @@ class BrowserSession:
 
     def __init__(self, log, on_finish) -> None:
         self._log = log
-        self._on_finish = on_finish     # 任务结束回调：on_finish(msg, can_rescroll)
+        self._on_finish = on_finish     # 任务结束回调：on_finish(msg, can_rescroll[, tabs])
+        self._on_finish_tabs = _callback_takes_tabs(on_finish)
         self._jobs: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
@@ -1625,7 +1648,7 @@ class BrowserSession:
                     return
                 if job[1] is not None:
                     job[1].mark_done()
-                self._on_finish("无法启动浏览器")
+                self._notify("无法启动浏览器", False, None)
             return
 
         with sync_playwright() as p:
@@ -1677,7 +1700,9 @@ class BrowserSession:
                     ctl.mark_done()
                 if ctl.stopped:
                     continue        # 停止时界面已更新，不要再发“完成”把状态栏盖掉
-                self._on_finish(msg, can_rescroll)
+                # 顺手报一下窗口里还有几个标签页：合并下完自动续篇按它判断（见
+                # App._maybe_auto_next）。只有浏览器线程能碰 ctx.pages，所以在这里数。
+                self._notify(msg, can_rescroll, self._tab_count())
             self._close_browser()    # 只是断开连接：浏览器窗口留着（关程序不关浏览器）
 
     def _attach_existing(self, cfg: Config) -> bool:
@@ -1765,6 +1790,31 @@ class BrowserSession:
             return True
         except Exception:
             return False
+
+    def _notify(self, msg: str, can_rescroll: bool, tabs) -> None:
+        """把收尾消息交给界面；老的两参回调（诊断脚本）也照样能用。
+
+        第三个参数是“收尾那一刻窗口里还有几个标签页”（读不到给 None），自动续篇
+        按它判断该不该开下一篇（见 `App._maybe_auto_next`）。
+        """
+        if self._on_finish_tabs:
+            self._on_finish(msg, can_rescroll, tabs)
+        else:
+            self._on_finish(msg, can_rescroll)
+
+    def _tab_count(self):
+        """窗口里现在还剩几个标签页（读不到给 None）。**只能在浏览器线程调用**。
+
+        合并下完要不要自动续篇就看它（`App.AUTO_NEXT_MAX_TABS`，见 `_maybe_auto_next`）：
+        每篇 100+ 张图，标签页攒到 3 个就停，别把内存吃满。
+        读不到时给 None——调用方按“不续”处理，绝不猜一个 0 出来把窗口堆满。
+        """
+        if self._ctx is None:
+            return None
+        try:
+            return len([pg for pg in self._ctx.pages if _page_alive(pg)])
+        except Exception:                          # noqa: BLE001 —— 窗口刚好被关掉
+            return None
 
     def is_connected(self) -> bool:
         """连着一个窗口没有（纯 Python 判断，任何线程都能调）。
@@ -1917,6 +1967,11 @@ class App:
         self.session = BrowserSession(self.log, self._job_finished)
         self._busy = False               # 当前有没有任务在跑（跑任务 / 重新滚动都算）
         self._job_scrolls = False        # 这个任务本身是不是在滚页面（“只滚动”/“重新滚动”）
+        # 合并下完自动续篇（见 _maybe_auto_next）：_run_cfg 记这次真正开的是哪一篇
+        # （勾着“开始前编号 +1”时和界面上显示的是同一个），_auto_pending 记这次任务
+        # 收尾后该不该接着开下一篇（只有合并模式才续）。
+        self._run_cfg: Config | None = None
+        self._auto_pending = False
         self._scroll_btn_text = "滚动"    # 滚动键当前文案：“滚动”/“暂停”（变的时候才 configure）
         self._speed_guard = False        # 调速条 / 输入框互相回写时防循环
         self._speed_after = None         # 调速日志防抖
@@ -1957,6 +2012,7 @@ class App:
             "reset_top": tk.BooleanVar(value=bool(self.cfg.reset_top)),
             "whole_first": tk.BooleanVar(value=bool(self.cfg.whole_first)),
             "auto_next": tk.BooleanVar(value=bool(self.cfg.auto_next)),
+            "auto_merge_next": tk.BooleanVar(value=bool(self.cfg.auto_merge_next)),
             "right_click_start": tk.BooleanVar(value=bool(self.cfg.right_click_start)),
             "space_pause": tk.BooleanVar(value=bool(self.cfg.space_pause)),
             "arrow_speed": tk.BooleanVar(value=bool(self.cfg.arrow_speed)),
@@ -2059,6 +2115,16 @@ class App:
             opts, text="开始前编号 +1", variable=self.vars["auto_next"]
         )
         self.auto_box.pack(side="left", padx=(10, 2))
+        # 合并下完自动续篇单独占一行：塞进选项行会把窗口撑宽（见下面 keys_bar 的说明）。
+        # 开关只管“要不要自动接着开”，判定条件（标签页数）写在旁边的小字上。
+        next_bar = ttk.Frame(root, padding=(10, 0, 10, 4))
+        next_bar.pack(fill="x")
+        self.auto_merge_box = ttk.Checkbutton(
+            next_bar, text="下完自动下一篇", variable=self.vars["auto_merge_next"]
+        )
+        self.auto_merge_box.pack(side="left", padx=(0, 8))
+        ttk.Label(next_bar, text="（合并下载完、窗口里标签页少于 %d 个时自动开编号 +1 那篇）"
+                  % self.AUTO_NEXT_MAX_TABS, foreground="#888780").pack(side="left")
         # 三个全局热键开关单独一行：塞在选项行里会把窗口撑得太宽
         keys_bar = ttk.Frame(root, padding=(10, 0, 10, 4))
         keys_bar.pack(fill="x")
@@ -2231,6 +2297,7 @@ class App:
         self.pages_box.configure(state="disabled" if pure_scroll else "normal")
         self.distance_box.configure(state="disabled" if (is_merge or pure_scroll) else "normal")
         self.whole_box.configure(state="normal" if is_merge else "disabled")
+        self.auto_merge_box.configure(state="normal" if is_merge else "disabled")
         if is_merge:
             self.status.set("合并模式：第 1 页若带整组图片地址就直接排一页，否则逐页抓取拼成一页；合并后不自动滚动")
         elif by_url:
@@ -2305,10 +2372,13 @@ class App:
                     if self.ctl is not None and self.ctl.stopped:
                         continue          # 已点“停止”：状态栏保持“已停止”，别被迟到的消息盖掉
                     if isinstance(payload, tuple):
-                        msg, can_rescroll = payload
+                        # (msg, can_rescroll) 是老格式；(msg, can_rescroll, tabs) 多了
+                        # “收尾时窗口里还有几个标签页”，自动续篇要用（见 _maybe_auto_next）
+                        msg, can_rescroll = payload[0], (payload[1] if len(payload) > 1 else False)
+                        tabs = payload[2] if len(payload) > 2 else None
                     else:
-                        msg, can_rescroll = payload, False
-                    self._finish(msg, can_rescroll)
+                        msg, can_rescroll, tabs = payload, False, None
+                    self._finish(msg, can_rescroll, tabs)
         except queue.Empty:
             pass
         # 任务跑着时点过“开始”：旧任务一收尾就接上（不阻塞界面，见 start()）
@@ -2327,6 +2397,7 @@ class App:
     ARROW_GAP = 0.08        # 秒：← → 是“按一下跳一档”，连按要能连续生效，所以只挡抖动
     SPEED_STEP = 100        # 每按一下 ← / → 改多少 px/秒
     SPEED_MIN = 20          # 和调速滑块的下限对齐
+    AUTO_NEXT_MAX_TABS = 3  # 窗口里标签页少于这个数才自动续篇（每篇 100+ 张图，留太多吃内存）
 
     def _tick_global_keys(self) -> None:
         """每 40ms 问一次“右键 / 空格 / ← / → 刚按下了吗”。全在 Tk 线程里。"""
@@ -2535,6 +2606,7 @@ class App:
             keep_login=bool(self.vars["keep_login"].get()),
             reset_top=bool(self.vars["reset_top"].get()),
             auto_next=auto_next,
+            auto_merge_next=bool(self.vars["auto_merge_next"].get()),
             right_click_start=bool(self.vars["right_click_start"].get()),
             space_pause=bool(self.vars["space_pause"].get()),
             arrow_speed=bool(self.vars["arrow_speed"].get()),
@@ -2613,6 +2685,9 @@ class App:
         self.ctl = Controller()
         self.ctl.set_speed(run_cfg.speed)   # 以界面当前值为准，运行中随时可改
         self.status.set("运行中…")
+        # 记下这次真正开的是哪一篇、以及收尾后要不要自动续篇（见 _maybe_auto_next）
+        self._run_cfg = run_cfg
+        self._auto_pending = (run_cfg.page_mode == "merge")
         # 开始按钮**一直可点**：跑着时点它 = 先结束当前任务再开新的（见 start()）。
         self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="normal")
@@ -2647,9 +2722,13 @@ class App:
         self.session.submit(cfg, ctl)
         self.thread = self.session.thread      # 只用来显示 / 调试，线程本身由 session 管
 
-    def _job_finished(self, msg: str, can_rescroll: bool = False) -> None:
-        """浏览器线程跑完一个任务 → 通知 UI（只在队列里排，不直接碰控件）。"""
-        self.q.put(("done", (msg, can_rescroll)))
+    def _job_finished(self, msg: str, can_rescroll: bool = False, tabs=None) -> None:
+        """浏览器线程跑完一个任务 → 通知 UI（只在队列里排，不直接碰控件）。
+
+        tabs 是收尾那一刻窗口里的标签页数（浏览器线程数的，UI 线程不碰 Playwright
+        对象）——合并下完要不要自动续篇就看它，见 `_maybe_auto_next`。
+        """
+        self.q.put(("done", (msg, can_rescroll, tabs)))
 
     def rescroll(self) -> None:
         """把窗口里当前正在看的那一页再滚一遍：不重新抓取、不重新合并、也不看网址栏。
@@ -2670,6 +2749,7 @@ class App:
         self.ctl.set_speed(cfg.speed)
         self._busy = True
         self._job_scrolls = True                  # 这个任务本身就是滚动
+        self._auto_pending = False                # 滚一遍不算下载，别顺手开下一篇
         self.status.set("滚动中…")
         self.start_btn.configure(state="normal")   # 滚着也能点“开始”：先停再开下一篇
         self.stop_btn.configure(state="normal")
@@ -2747,6 +2827,7 @@ class App:
             self.ctl.stop()
             self._busy = False
             self._job_scrolls = False
+            self._auto_pending = False        # 停了就别再自动开下一篇
             self.status.set("已停止 · 浏览器窗口保留，可继续手动查看")
             self.log("已停止：任务结束，浏览器窗口保留；下次“开始”直接复用这个窗口")
             self.start_btn.configure(state="normal")
@@ -2755,7 +2836,7 @@ class App:
             self.stop_btn.configure(state="disabled")
             # 停止只结束任务，页面还留在窗口里
 
-    def _finish(self, msg: str, can_rescroll: bool = False) -> None:
+    def _finish(self, msg: str, can_rescroll: bool = False, tabs=None) -> None:
         """任务收尾：按钮全部恢复。
 
         can_rescroll 只为兼容旧调用保留：界面上已经没有“重新滚动”按钮了，
@@ -2767,6 +2848,49 @@ class App:
         self.start_btn.configure(state="normal")
         self._sync_scroll_btn(force=True)     # 收尾后按钮回到 [滚动]（还能再滚一遍）
         self.stop_btn.configure(state="disabled")
+        self._maybe_auto_next(msg, tabs)
+
+    def _maybe_auto_next(self, msg: str, tabs) -> bool:
+        """合并下载收尾后，标签页还不到 3 个就静默接着开下一篇（完全等同点“开始”）。
+
+        只认“这一次是合并任务、而且正常跑完”：
+
+        - 下一次开哪篇：这次真正打开的那篇（`_run_cfg.url`）编号 +1，和勾着
+          “开始前编号 +1”再点一次“开始”是同一篇；勾没勾那个开关都按这个走，
+          否则自动续篇会原地重开同一篇；
+        - 标签页数：用浏览器线程在收尾那一刻数的（`tabs`），**不少于 3 个就不再续**
+          ——每篇 100+ 张图，攒太多标签页吃内存；关掉几个再点“开始”就能接着跑；
+        - 点过“停止”、还在等上一个任务收尾（`_pending_start`）、出错收尾，都不续。
+
+        `tabs` 给 None（读不到）时也按“不续”处理：宁可不自动开，也别把窗口堆满。
+        """
+        if not self._auto_pending or self._closing:
+            return False
+        self._auto_pending = False            # 只续一次；新任务由 _launch 重新置位
+        if not self.vars["auto_merge_next"].get() or self._pending_start is not None:
+            return False
+        if not str(msg).startswith("完成"):
+            return False
+        last = self._run_cfg
+        if last is None or last.page_mode != "merge":
+            return False
+        nxt = bump_url_number(last.url)
+        if nxt is None:
+            self.log("自动下一篇：网址里没有可递增的编号，这次不续（点“开始”还是这一篇）")
+            return False
+        if tabs is None or tabs >= self.AUTO_NEXT_MAX_TABS:
+            if tabs is not None:
+                self.log(f"窗口里已有 {tabs} 个标签页（不少于 {self.AUTO_NEXT_MAX_TABS} 个）："
+                         "先不自动开下一篇，关掉几个再点“开始”")
+            return False
+        run_cfg = replace(last, url=nxt)
+        self.vars["url"].set(nxt)             # 界面上的网址跟着走（下次手动“开始”也从这篇续）
+        self.log(f"下载完成，窗口里 {tabs} 个标签页（< {self.AUTO_NEXT_MAX_TABS}）："
+                 f"自动打开下一篇 {nxt.rsplit('/', 1)[-1]}（和点“开始”一样）")
+        self._busy = False
+        self._job_scrolls = False
+        self._launch(run_cfg)
+        return True
 
     def on_close(self) -> None:
         self._closing = True                    # 先停看护：别再往浏览器里塞活

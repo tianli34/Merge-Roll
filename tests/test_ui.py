@@ -604,6 +604,150 @@ ui.vars["space_pause"].set(True)
 ui._busy = False
 ui._job_scrolls = False
 
+# ---- 合并下完自动续篇（2026-12-05）----------------------------------------
+# 规则：合并任务正常跑完、且窗口里标签页不到 3 个 → 静默接着开下一篇（等同点“开始”，
+# 开的是“这次真正打开那篇”的编号 +1）；标签页够 3 个、出错收尾、点过停止、开关关掉都不续。
+
+# 浏览器线程数的标签页数：拆开机制单独验一遍（关掉的标签页不算）
+class _FakePage:
+    def __init__(self, closed=False):
+        self.closed = closed
+
+    def is_closed(self):
+        return self.closed
+
+
+class _FakeCtx:
+    def __init__(self, pages):
+        self.pages = pages
+
+
+_sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+assert _sess._tab_count() is None, "没有窗口时读不到标签页数，应该给 None（按“不续”处理）"
+_sess._ctx = _FakeCtx([_FakePage(), _FakePage(closed=True), _FakePage()])
+assert _sess._tab_count() == 2, _sess._tab_count()
+print("tab count OK")
+_sess._ctx = None
+
+# “完成”消息里的标签页数要能完整传到 _finish（老的两元组格式也得兼容）
+_seen_finish = []
+_orig_finish = ui._finish
+ui._finish = lambda msg, can_rescroll=False, tabs=None: _seen_finish.append((msg, can_rescroll, tabs))
+ui.ctl = app.Controller()
+ui._busy = False
+try:
+    ui.q.put(("done", ("完成", True, 2)))
+    ui._drain()
+    ui.q.put(("done", ("完成", True)))
+    ui._drain()
+finally:
+    ui._finish = _orig_finish
+assert _seen_finish[0] == ("完成", True, 2), _seen_finish[0]
+assert _seen_finish[1] == ("完成", True, None), _seen_finish[1]
+print("done payload carries tabs OK")
+
+assert ui.vars["auto_merge_next"].get() is True, "默认就该开着（配置里没这个键时按 True）"
+
+
+def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.html",
+             enabled=True, page_mode="merge"):
+    """起一个“合并任务”，再造一条收尾消息，返回这次之后又开了哪几篇。"""
+    ui._pending_start = None
+    ui._pending_ctl = None
+    ui.vars["auto_merge_next"].set(enabled)
+    ui.vars["page_mode"].set(app.PAGE_MODES[[m for m in ("click", "url", "merge", "scroll")].index(page_mode)])
+    ui._sync_page_mode()
+    ui.vars["url"].set(url)
+    root.update()
+    cfg = ui._read_config()
+    assert cfg is not None
+    started.clear()
+    ui._busy = False
+    app.App._worker = _fake_worker
+    try:
+        ui._launch(cfg)
+        started.clear()                      # 只关心“收尾之后又开了哪几篇”
+        ui.q.put(("done", (done_msg, True, tabs)))
+        ui._drain()
+    finally:
+        app.App._worker = _orig_worker
+    return started
+
+
+started = []
+_fake_worker = lambda _self, cfg, ctl: started.append(cfg.url)
+_orig_worker = app.App._worker
+
+# 1) 正常收尾 + 标签页 1 个 → 自动开 3740
+_next = _run_one("完成 · 页面留在窗口里", 1)
+assert [u.rsplit("/", 1)[-1] for u in _next] == ["3740.html"], f"该自动开下一篇：{_next}"
+assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
+assert "自动打开下一篇 3740.html" in ui.log_text.get("1.0", "end")
+print("auto next after merge OK:", _next)
+
+# 2) 标签页已经 3 个 → 不续，并且说清为什么（不然看着像“怎么停了”）
+_next = _run_one("完成 · 页面留在窗口里", 3)
+assert not _next, f"标签页够了就别再开：{_next}"
+assert "先不自动开下一篇" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+print("auto next stops at 3 tabs OK")
+
+# 3) 开关关掉 → 不续
+_next = _run_one("完成 · 页面留在窗口里", 1, enabled=False)
+assert not _next, f"开关关掉后不该自动开：{_next}"
+print("auto next switch off OK")
+
+# 4) 出错收尾 → 不续（别拿着坏页面一路开下去）
+_next = _run_one("出错（详见日志）", 1)
+assert not _next, f"出错收尾不该续：{_next}"
+print("auto next skips on error OK")
+
+# 5) 已经排着下一次开始 → 不叠加第二次开始（收尾消息本来也会被 _drain 吞掉）
+_cfg_pending = ui._read_config()
+assert _cfg_pending is not None
+ui._pending_start = (_cfg_pending, _cfg_pending)
+ui._pending_ctl = None
+ui._run_cfg = _cfg_pending
+ui._auto_pending = True
+try:
+    assert ui._maybe_auto_next("完成 · 页面留在窗口里", 1) is False, "有排队的开始就不能再续一篇"
+finally:
+    ui._pending_start = None
+    ui._pending_ctl = None
+print("auto next respects pending start OK")
+
+# 6) 网址里没有编号 → 不续，只写一行提示
+_next = _run_one("完成 · 页面留在窗口里", 1, url="https://a.com/x/list?p=2")
+assert not _next, f"没编号没法推下一篇：{_next}"
+assert "没有可递增的编号" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+print("auto next needs a number OK")
+
+# 7) 只滚动 / 点“停止”不算下载 → 不续
+_next = _run_one("完成 · 页面留在窗口里", 1, page_mode="scroll")
+assert not _next, f"只滚动不是下载，不该续：{_next}"
+ui.vars["page_mode"].set(app.PAGE_MODES[2])
+ui._sync_page_mode()
+ui._auto_pending = True                   # stop() 里要把它清掉
+ui.ctl = app.Controller()
+ui._busy = True
+ui.stop()
+assert ui._auto_pending is False
+print("auto next only for merge OK")
+
+# 复选框只在合并模式可点（别的模式下它没意义）
+ui.vars["page_mode"].set(app.PAGE_MODES[3])
+ui._sync_page_mode()
+assert str(ui.auto_merge_box.cget("state")) == "disabled", ui.auto_merge_box.cget("state")
+ui.vars["page_mode"].set(app.PAGE_MODES[2])
+ui._sync_page_mode()
+assert str(ui.auto_merge_box.cget("state")) == "normal"
+print("auto next checkbox follows mode OK")
+ui.vars["auto_merge_next"].set(True)
+ui._auto_pending = False
+
+ui.vars["space_pause"].set(True)
+ui._busy = False
+ui._job_scrolls = False
+
 ui._busy = False                     # 没有真任务在跑，别让 on_close 去等
 ui.on_close()
 app.CONFIG_PATH = _orig_cfg_path      # 临时配置只是测试用的，不留给下一次
