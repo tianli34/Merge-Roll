@@ -1972,6 +1972,11 @@ class App:
         # 收尾后该不该接着开下一篇（只有合并模式才续）。
         self._run_cfg: Config | None = None
         self._auto_pending = False
+        # 收尾时标签页还 >= 3 个 → 不硬续，先把“下次该开的那篇”挂在这里，等窗口里
+        # 标签页少于 3 个再自己接手（见 _resume_when_tabs_free）。
+        self._auto_deferred: Config | None = None
+        self._deferred_n = None          # 上次报过的标签页数，只在数字变了时写日志
+        self._tab_probe_at = 0.0         # 上次数标签页的时间（time.monotonic）
         self._scroll_btn_text = "滚动"    # 滚动键当前文案：“滚动”/“暂停”（变的时候才 configure）
         self._speed_guard = False        # 调速条 / 输入框互相回写时防循环
         self._speed_after = None         # 调速日志防抖
@@ -2383,6 +2388,8 @@ class App:
             pass
         # 任务跑着时点过“开始”：旧任务一收尾就接上（不阻塞界面，见 start()）
         self._pump_pending_start()
+        # 挂起中的自动续篇：标签页关到少于 3 个就自己接着开（见 _resume_when_tabs_free）
+        self._resume_when_tabs_free()
         # 旁路滚动滚到底是浏览器线程自己收的尾（不发“完成”给 UI），按钮得在这里跟上：
         # 滚完了就回到 [滚动]，还在滚就一直是 [暂停]。文本没变时 _sync 什么都不做。
         self._sync_scroll_btn()
@@ -2398,6 +2405,7 @@ class App:
     SPEED_STEP = 100        # 每按一下 ← / → 改多少 px/秒
     SPEED_MIN = 20          # 和调速滑块的下限对齐
     AUTO_NEXT_MAX_TABS = 3  # 窗口里标签页少于这个数才自动续篇（每篇 100+ 张图，留太多吃内存）
+    AUTO_NEXT_PROBE_S = 2.0  # 秒：挂起后隔多久去数一次标签页（_drain 每 120ms 叫，靠这个节流）
 
     def _tick_global_keys(self) -> None:
         """每 40ms 问一次“右键 / 空格 / ← / → 刚按下了吗”。全在 Tk 线程里。"""
@@ -2681,6 +2689,10 @@ class App:
 
     def _launch(self, run_cfg: Config, cfg: Config | None = None) -> None:
         """真的把任务交给浏览器线程（新开一个 Controller，界面切到“运行中”）。"""
+        # 已经开始新的了（手动点“开始”或待续自己接手）：之前挂着的“等标签页腾出来”作废，
+        # 不然它会在这篇下完之后再插一篇，变成连开两篇。
+        self._auto_deferred = None
+        self._deferred_n = None
         save_config(run_cfg)
         self.ctl = Controller()
         self.ctl.set_speed(run_cfg.speed)   # 以界面当前值为准，运行中随时可改
@@ -2750,6 +2762,7 @@ class App:
         self._busy = True
         self._job_scrolls = True                  # 这个任务本身就是滚动
         self._auto_pending = False                # 滚一遍不算下载，别顺手开下一篇
+        self._auto_deferred = None                # 挂起的“等标签页腾出来”也取消：改滚这一页了
         self.status.set("滚动中…")
         self.start_btn.configure(state="normal")   # 滚着也能点“开始”：先停再开下一篇
         self.stop_btn.configure(state="normal")
@@ -2823,6 +2836,13 @@ class App:
             self._pending_ctl = None
             self._pending_warned = False
             self.log("已取消等着的下一次开始（“停止”也管排队）")
+        if self._auto_deferred is not None:
+            # 挂起中的“等标签页腾出来”也算一种待办，一并取消掉
+            self._auto_deferred = None
+            self._deferred_n = None
+            self.status.set("已取消等待 · 不再自动续篇")
+            self.log("已取消“等标签页腾出来就续”：不会自己开下一篇了，想续点“开始”")
+            self.stop_btn.configure(state="disabled")
         if self.ctl is not None and self._running():
             self.ctl.stop()
             self._busy = False
@@ -2858,11 +2878,12 @@ class App:
         - 下一次开哪篇：这次真正打开的那篇（`_run_cfg.url`）编号 +1，和勾着
           “开始前编号 +1”再点一次“开始”是同一篇；勾没勾那个开关都按这个走，
           否则自动续篇会原地重开同一篇；
-        - 标签页数：用浏览器线程在收尾那一刻数的（`tabs`），**不少于 3 个就不再续**
-          ——每篇 100+ 张图，攒太多标签页吃内存；关掉几个再点“开始”就能接着跑；
+        - 标签页数：用浏览器线程在收尾那一刻数的（`tabs`），**不少于 3 个就挂起**
+          ——每篇 100+ 张图，攒太多标签页吃内存；挂起后由 `_resume_when_tabs_free`
+          每 2 秒探一次，你关到少于 3 个它就自己接着开，不用回来点“开始”；
         - 点过“停止”、还在等上一个任务收尾（`_pending_start`）、出错收尾，都不续。
 
-        `tabs` 给 None（读不到）时也按“不续”处理：宁可不自动开，也别把窗口堆满。
+        `tabs` 给 None（读不到）时也先挂起：等探测拿到真实数字再决定。
         """
         if not self._auto_pending or self._closing:
             return False
@@ -2878,19 +2899,75 @@ class App:
         if nxt is None:
             self.log("自动下一篇：网址里没有可递增的编号，这次不续（点“开始”还是这一篇）")
             return False
+        nxt_cfg = replace(last, url=nxt)
         if tabs is None or tabs >= self.AUTO_NEXT_MAX_TABS:
-            if tabs is not None:
-                self.log(f"窗口里已有 {tabs} 个标签页（不少于 {self.AUTO_NEXT_MAX_TABS} 个）："
-                         "先不自动开下一篇，关掉几个再点“开始”")
+            # 不放弃，挂起来等：人可能就在旁边关标签页，关到少于 3 个就自己接着开
+            self._auto_deferred = nxt_cfg
+            self._deferred_n = tabs
+            self._tab_probe_at = time.monotonic()      # 从现在起隔 2 秒探一次
+            self.vars["url"].set(nxt)                  # 界面先跟着走：手动“开始”也是这一篇
+            save_config(nxt_cfg)                       # 配置一起跟上：挂着关掉程序，下次也从这篇续
+            shown = "读不到" if tabs is None else f"{tabs} 个"
+            self.log(f"下载完成，窗口里 {shown}标签页（不少于 {self.AUTO_NEXT_MAX_TABS} 个）："
+                     f"先挂起，关到少于 {self.AUTO_NEXT_MAX_TABS} 个就自动打开下一篇 "
+                     f"{nxt.rsplit('/', 1)[-1]}；点“停止”或取消勾选可结束等待")
+            self.status.set(f"已下完 · 等标签页少于 {self.AUTO_NEXT_MAX_TABS} 个就继续")
+            self.stop_btn.configure(state="normal")    # 空闲时也让它能用来取消等待
             return False
-        run_cfg = replace(last, url=nxt)
         self.vars["url"].set(nxt)             # 界面上的网址跟着走（下次手动“开始”也从这篇续）
         self.log(f"下载完成，窗口里 {tabs} 个标签页（< {self.AUTO_NEXT_MAX_TABS}）："
                  f"自动打开下一篇 {nxt.rsplit('/', 1)[-1]}（和点“开始”一样）")
         self._busy = False
         self._job_scrolls = False
-        self._launch(run_cfg)
+        self._launch(nxt_cfg)
         return True
+
+    def _resume_when_tabs_free(self) -> None:
+        """挂起中的自动续篇：窗口里标签页一少于 3 个就自己接着开。
+
+        由 `_drain` 每 120ms 叫一次，真正去数的间隔是 `AUTO_NEXT_PROBE_S`（2 秒），
+        没有挂起时零开销。数法用 `existing_page_count()`——纯 HTTP 读 `/json/list`，
+        不碰 Playwright 对象，UI 线程自己就能数；和收尾那一刻浏览器线程数的是同一
+        堆页面（合并页 about:blank 算，edge:// / devtools:// 不算）。
+
+        结束等待的几种情况：取消勾选、窗口没了（0 个标签页）、开新任务（`_launch`
+        清掉）、点“停止”。
+        """
+        if self._auto_deferred is None or self._closing:
+            return
+        if not self.vars["auto_merge_next"].get():
+            self._auto_deferred = None
+            self._deferred_n = None
+            self.status.set("已下完 · 不再自动续篇")
+            self.log("“下完自动下一篇”被取消勾选：不再等标签页腾出来，想续点“开始”")
+            return
+        if self._pending_start is not None or self._busy:
+            return                      # 已经在跑别的 / 排着队：不插队
+        now = time.monotonic()
+        if now - self._tab_probe_at < self.AUTO_NEXT_PROBE_S:
+            return
+        self._tab_probe_at = now
+        n = existing_page_count()
+        if n <= 0:
+            self._auto_deferred = None
+            self._deferred_n = None
+            self.status.set("已下完 · 浏览器窗口没了，不再自动续篇")
+            self.log("等续篇时发现浏览器窗口已经不在了（0 个标签页）：不再自动续，"
+                     "点“开始”会重新开窗口")
+            return
+        if n >= self.AUTO_NEXT_MAX_TABS:
+            if n != self._deferred_n:   # 只在数字变了时写一行，别每 2 秒刷屏
+                self._deferred_n = n
+                self.log(f"还在等：窗口里 {n} 个标签页，关到少于 "
+                         f"{self.AUTO_NEXT_MAX_TABS} 个就自动接着开")
+            return
+        run_cfg = self._auto_deferred
+        self._auto_deferred = None
+        self._deferred_n = None
+        self.vars["url"].set(run_cfg.url)
+        self.log(f"标签页腾出来了（现在 {n} 个）：自动打开下一篇 "
+                 f"{run_cfg.url.rsplit('/', 1)[-1]}（和点“开始”一样）")
+        self._launch(run_cfg)
 
     def on_close(self) -> None:
         self._closing = True                    # 先停看护：别再往浏览器里塞活
