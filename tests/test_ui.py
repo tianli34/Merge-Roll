@@ -71,7 +71,8 @@ finally:
 root.update()
 assert submitted and submitted[-1][1] is True, submitted
 assert ui._busy, "重新滚动期间算任务在跑"
-assert str(ui.start_btn.cget("state")) == "disabled"
+# 滚动期间“开始”不灰：点它 = 先让这一页停滚、收尾后开下一篇（见 App.start）
+assert str(ui.start_btn.cget("state")) == "normal", "滚动期间“开始”也该可点"
 assert "滚动中" in ui.status.get(), ui.status.get()
 print("rescroll submits job OK:", ui.status.get())
 # 滚完：任务收尾，开始恢复
@@ -189,20 +190,44 @@ root.update()
 assert "保留" in ui.status.get(), ui.status.get()
 print("stop keeps window OK:", ui.status.get())
 
-# 再点“开始”：先把上一个任务收尾，浏览器窗口复用——不关旧窗口，也不新开窗口
+# 再点“开始”：先把上一个任务收尾，浏览器窗口复用——不关旧窗口，也不新开窗口。
+# 收尾是异步的：start() 只发 request_close 并记下待启动，接口不卡（以前是在 UI
+# 线程里 wait_done 干等）。旧任务 done 之后由 _drain 接手开新的。
 started = []
 _orig_worker = app.App._worker
 app.App._worker = lambda self, cfg, ctl: started.append(ctl)
 try:
     old_ctl = ui.ctl
-    old_ctl.mark_done()               # 上一个任务已经跑完，只等 UI 收消息
-    ui._busy = True                   # 停在“窗口保留中”也算任务还没结束
+    ui._busy = True                   # 上一个任务还在跑（没 done）
     ui.vars["keep_login"].set(False)
     ui.start()
     assert old_ctl.closing, "新任务开始前应先结束上一个任务"
-    assert started and started[0] is not old_ctl, "应开始一个新任务"
+    assert not started, "旧任务还没收尾，不能立刻开新的（会抢同一个 Controller）"
+    assert ui._pending_start is not None, "应排一个“收尾后就开”的请求"
+    assert ui._pending_ctl is old_ctl, ui._pending_ctl
+    # 等太久要提醒一句（否则看着像点了没反应）
+    ui._pending_since -= 11.0
+    ui._drain()
+    ui._drain()
+    assert "还没停下来" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+    old_ctl.mark_done()               # 旧任务真的收尾了
+    ui._drain()                       # drain 每 120ms 就会跑一次，这里手动叫一次
+    assert started and started[0] is not old_ctl, "旧任务收尾后应开始一个新任务"
+    assert ui._pending_start is None, "接上之后请求要清掉，不能重复开"
     assert ui.session.thread is None, "界面测试不该真的启动浏览器线程"
     print("start reuses window OK")
+
+    # 连点两下：第二次不该再排一个，也不能把第一次的请求挤掉
+    ui._busy = True
+    ui.ctl = app.Controller()
+    ui.start()
+    queued = ui._pending_start
+    ui.start()
+    assert ui._pending_start is queued, "重复点击不该覆盖已排好的请求"
+    ui.ctl.mark_done()
+    ui._drain()
+    assert ui._pending_start is None
+    print("double start dedup OK")
 
     ui._busy = True
     ui.ctl.mark_done()
@@ -307,8 +332,13 @@ finally:
 assert seen, "空闲时右键应等同点“开始”"
 print("right click starts OK:", seen[-1])
 
-# 任务跑着的时候：右键不能像“开始”按钮那样把当前任务掐掉，只记一行日志
+# 任务跑着的时候：右键和按钮同一套语义——先让当前任务收尾，收尾后开新的。
+# 不卡界面（不等 wait_done），也不许两个任务抢同一个 Controller。
+ui._pending_start = None
+ui._pending_ctl = None
 ui._busy = True
+ui.ctl = app.Controller()
+busy_ctl = ui.ctl
 _orig_log, _logged = ui.log, []
 ui.log = lambda text: _logged.append(text)
 seen.clear()
@@ -317,9 +347,17 @@ try:
     _tick_once()
 finally:
     ui.log = _orig_log
-assert not seen, "任务在跑时右键不能打断当前任务"
-assert any("还在跑" in t for t in _logged), _logged
-print("right click ignored while busy OK")
+assert not seen, "旧任务还没收尾，右键不能立刻开新的"
+assert busy_ctl.closing, "右键应先请求结束当前任务"
+assert ui._pending_start is not None and ui._pending_ctl is busy_ctl, ui._pending_start
+busy_ctl.mark_done()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui._drain()
+finally:
+    app.App._worker = _orig_worker
+assert seen, "旧任务收尾后右键那次“开始”要接上"
+print("right click queues next run OK")
 
 # 开关关掉：右键不触发，但仍在轮询（否则重新勾上时要等下一次按下才认）
 ui._busy = False

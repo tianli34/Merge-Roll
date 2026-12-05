@@ -391,24 +391,42 @@ def _arm_space(page, cfg) -> bool:
 #     不是页面，得挂系统钩子才能拦，不做。
 # --------------------------------------------------------------------------- #
 CTX_MENU_BODY = r"""
-  if (window.__wbNoCtxMenu) return true;
-  window.__wbNoCtxMenu = true;
-  window.addEventListener('contextmenu', (e) => {
-    const t = e.target;
-    const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || (t && t.isContentEditable)) return;
-    e.preventDefault();
-  }, true);
+  // 每次都必须真的挂一遍，不能靠 window 上的标记提前返回：
+  // 合并页是 set_content（document.open）出来的，浏览器会把 Window / Document 上
+  // 的所有监听器摘掉，但 Window 对象复用得一模一样、挂在上面的自定义属性一个不少。
+  // 以前这里写的是 `if (window.__wbNoCtxMenu) return true`，结果合并页被 set_content
+  // 之后补装这一次直接空转——现场表现就是“右键菜单又弹出来了”。
+  // 所以固定一个具名 handler：先撤再挂，重复调用只会留一份。
+  const KEY = '__wbNoCtxMenuHandler';
+  if (typeof window[KEY] !== 'function') {
+    window[KEY] = (e) => {
+      const t = e.target;
+      const tag = (t && t.tagName) ? String(t.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (t && t.isContentEditable)) return;
+      e.preventDefault();
+    };
+  }
+  try { window.removeEventListener('contextmenu', window[KEY], true); } catch (err) {}
+  window.addEventListener('contextmenu', window[KEY], true);
   return true;
 """
 
 
 def _mute_context_menu(page) -> bool:
-    """当前这份文档里屏蔽右键菜单（重复调用无害）。"""
+    """当前这份文档里屏蔽右键菜单。
+
+    **重复调用就是重装**：合并页被 `set_content` 摘掉监听器之后，靠的就是再调一次
+    （见 `CTX_MENU_BODY` 里的说明，别改回“装过就跳过”）。
+    """
     try:
         return bool(page.evaluate("() => {" + CTX_MENU_BODY + "}"))
     except Exception:
         return False
+
+
+# 每页只挂一份 init script：页面对象一多、任务跑得久，`_prep_page` 会被叫很多次，
+# 不判重的话每次导航都要把几十份一模一样的脚本各跑一遍。
+_CTX_INIT_SEEN: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
 
 def _install_ctx_menu(page) -> bool:
@@ -416,11 +434,21 @@ def _install_ctx_menu(page) -> bool:
 
     只装当前文档是不够的：图集站点点“下一页”、URL 递增模式都会换文档，
     监听器会随旧文档一起消失；`page.add_init_script` 让每个新文档都自动装上。
+
+    但 init script **救不了合并页**：`set_content` / `document.open()` 不创建新 Window，
+    init script 不会重跑，只有这里显式 `_mute_context_menu` 那一下能装回去——
+    所以下面这个返回值很要紧，`_prep_page` 靠它把合并页补上。
     """
     try:
-        page.add_init_script("(() => {" + CTX_MENU_BODY + "})()")
-    except Exception:
-        pass
+        first = page not in _CTX_INIT_SEEN
+    except TypeError:                       # 页面对象不可哈希：退回每次挂
+        first = True
+    if first:
+        try:
+            page.add_init_script("(() => {" + CTX_MENU_BODY + "})()")
+            _CTX_INIT_SEEN[page] = True
+        except Exception:
+            pass
     return _mute_context_menu(page)
 
 
@@ -668,12 +696,16 @@ def _wait_pending_at_bottom(page, ctl: Controller, log,
 
 def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float = 20.0,
                     follow_pending: bool = False,
-                    pending_budget: float = 60.0, no_progress: float = 60.0) -> None:
+                    pending_budget: float = 60.0, no_progress: float = 60.0,
+                    tab_watch=None) -> None:
     """一直滚到页面底部（合并模式下用），高度随图片加载增长会实时重算。
 
     follow_pending=True 时，滚到底但还有图片在下载就不算结束：等一会儿再继续，
     免得页面底部后半截图片还没下完就停了。pending_budget 是这份等待的总预算，
     出图慢的站点要按张数放大（见 _wait_budget）；no_progress 是“多久没新图就算它断了”。
+
+    tab_watch（可选，见 app._TabWatch）：滚动只作用于当前标签页，人切走了就停下。
+    它是从 app 传进来的一个带 `poll()` 的对象——这里不反向 import app，避免循环依赖。
     """
     # 合并页强制用脚本滚动：滚轮按次落地、一阶一阶跳（实测 75% 的帧是静止的），
     # 在长图上看起来就像图片在抖；而合并页是本地文档，rAF 逐帧推进一定可用。
@@ -685,10 +717,10 @@ def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float 
             if merged and not _use_smooth(cfg):
                 log("合并页改用“脚本滚动”逐帧推进（滚轮模式会一阶一阶跳，看着像图片在抖）")
             _scroll_through_js(page, cfg, ctl, log, max_minutes, follow_pending,
-                               pending_budget, no_progress)
+                               pending_budget, no_progress, tab_watch)
         else:
             _scroll_through_wheel(page, cfg, ctl, log, max_minutes, follow_pending,
-                                  pending_budget, no_progress)
+                                  pending_budget, no_progress, tab_watch)
     finally:
         # 滚完只把守卫恢复成“热键开关该有的样子”，不是一律撤掉：下一按空格要是
         # “接着滚 / 重新滚”，这一下不能再被浏览器当成翻页（见 _arm_space）。
@@ -708,7 +740,7 @@ def _bottom_gap(page):
 
 def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: float,
                        follow_pending: bool, pending_budget: float = 60.0,
-                       no_progress: float = 60.0) -> None:
+                       no_progress: float = 60.0, tab_watch=None) -> None:
     """平滑模式：页面内 rAF 逐帧推进，Python 只做监控（100ms 一次）。
 
     速度 / 暂停都是即时下发的，所以运行中拖动调速条下一帧就变。
@@ -716,7 +748,7 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
     speed = ctl.speed_or(cfg.speed)
     if not _smooth_start(page, speed, 0):
         _scroll_through_wheel(page, cfg, ctl, log, max_minutes, follow_pending,
-                              pending_budget, no_progress)
+                              pending_budget, no_progress, tab_watch)
         return
 
     deadline = time.time() + max_minutes * 60
@@ -729,6 +761,10 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
     try:
         while time.time() < deadline:
             if ctl.stopped:
+                return
+            if tab_watch is not None and tab_watch.poll():
+                # 只滚当前标签页：人切走了就别在后台偷偷往下推（后台页还会被节流）
+                tab_watch.stop_note(log)
                 return
             # 注意：这里不能用 ctl.sleep()——它会在暂停期间一直阻塞，
             # 而位移是页面里的 rAF 在跑，阻塞期间就没法把“暂停”下发给页面。
@@ -769,7 +805,7 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
                     _smooth_stop(page)
                     remain = max(0.5, (deadline - time.time()) / 60.0)
                     _scroll_through_wheel(page, cfg, ctl, log, remain, follow_pending,
-                                          pending_budget, no_progress)
+                                          pending_budget, no_progress, tab_watch)
                     return
                 if idle >= 20.0:
                     log("滚了 20 秒页面纹丝不动：多半是内容放在内部容器里滚（window 不滚），"
@@ -788,7 +824,7 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
 
 def _scroll_through_wheel(page, cfg: Config, ctl: Controller, log, max_minutes: float = 20.0,
                           follow_pending: bool = False, pending_budget: float = 60.0,
-                          no_progress: float = 60.0) -> None:
+                          no_progress: float = 60.0, tab_watch=None) -> None:
     """滚轮模式：给“只认滚轮事件”的站点留着。
 
     位移按经过的时间累计（不再用固定的 step），所以实际速度更接近设定值；
@@ -804,6 +840,10 @@ def _scroll_through_wheel(page, cfg: Config, ctl: Controller, log, max_minutes: 
 
     while time.time() < deadline:
         if ctl.stopped:
+            return
+        if tab_watch is not None and tab_watch.poll():
+            # 滚轮是 CDP 派发的，后台标签页照样会动——所以这里更得看住当前标签页
+            tab_watch.stop_note(log)
             return
         if not ctl.running:
             ctl.sleep(tick)

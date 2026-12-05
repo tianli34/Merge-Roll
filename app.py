@@ -210,6 +210,16 @@ class Controller:
         return self._done.wait(max(0.0, timeout))
 
     @property
+    def done(self) -> bool:
+        """任务流程是否已经跑完（不等，直接问一句）。
+
+        UI 线程点“开始”时会让当前任务先收尾，然后靠这个标志判断“能不能开新的”
+        （见 `App._pump_pending_start`）——用的是事件，不是轮询队列，所以即使
+        被 `request_close()` 掐掉、浏览器线程压根不发“完成”消息，也照样能接上。
+        """
+        return self._done.is_set()
+
+    @property
     def running(self) -> bool:
         """滚动是否放行（False = 已暂停滚动）。下载侧不读这个。"""
         return self._scroll.is_set()
@@ -738,6 +748,33 @@ def _window_titles() -> list:
     return titles
 
 
+# 浏览器窗口标题里，“活动标签页标题”后面跟的就是浏览器自己加的那一截：
+#     "<标签页标题> 和另外 3 个页面 - 用户配置 1 - Microsoft​ Edge"   ← 实测 Edge
+#     "<标签页标题> - 个人 - Microsoft Edge"
+# 标签页标题自己也可能带 " - "（“解读 - 第三部分”），所以不切开再拼回去，只检查
+# “标题去掉前头那截之后，剩下的长不长成浏览器尾巴的样子”。
+# 注意：`和另外` 前面有空格，浏览器名里的 `Microsoft​ Edge` 带一个零宽空格，
+# 所以只按“非连字符”取段，不按固定字面量对。
+_WINDOW_TITLE_TAIL = re.compile(
+    r"^\s*(?:和另外\s*\d+\s*个页面)?\s*-\s*[^-]+(?:\s*-\s*[^-]+)?\s*$"
+)
+
+
+def _tab_title_matches(title: str, window_title: str) -> bool:
+    """窗口标题里的活动标签页，是不是 `title` 这一页。
+
+    只认“前缀 + 浏览器尾巴”这一种形状，不再用 `startswith` 模糊匹配：标题可能
+    互为前缀（“图集” / “图集 3744”），模糊匹配会把没在前台的那页认成当前页，
+    滚起来就是“滚错的标签页”（而且 `bring_to_front()` 还会把标签页切走）。
+    """
+    if not title or not window_title:
+        return False
+    if not window_title.startswith(title):
+        return False
+    rest = window_title[len(title):]
+    return rest == "" or bool(_WINDOW_TITLE_TAIL.match(rest))
+
+
 def _page_title(page) -> str:
     try:
         return (page.title() or "").strip()
@@ -773,50 +810,114 @@ def _page_state(page):
     return None
 
 
-def _front_page(ctx, fallback=None):
-    """挑窗口里“人正在看”的那个标签页。
+def _front_page(ctx, deep: bool = True):
+    """挑窗口里“人正在看”的那个标签页；**认不出来就返回 None，绝不猜**。
 
-    “重新滚动”滚的是当前这一页，而不是上次任务留下的 page：用户手动开的新标签页
-    （或在别的标签页里翻到别处）也该能被滚到。判断顺序：
+    滚动只作用于当前标签页，所以这里宁可交白卷也不能退回“上次任务那页”：以前
+    认不出就滚 fallback，人明明在看 A 页、程序把 B 页滚下去，还会顺手把标签页
+    `bring_to_front()` 切过去——现场看就是“滚动跑到别的标签页上去了”。
 
-    1. 窗口标题：标题栏里就是活动标签页的标题，跟窗口有没有焦点无关（最可靠）；
-    2. 焦点兜底：Playwright 默认伪装 hasFocus()，临时关掉后只有活动标签页是真的；
-    3. 还是认不出来就退回 fallback（上次任务那页），至少滚的是个活页面。
+    判断顺序（越靠前越可靠）：
+    1. 窗口标题：标题栏就是活动标签页的标题，跟窗口有没有焦点无关；
+    2. 焦点兜底：关掉 Playwright 的焦点模拟后，只有真在前台的那页报 `hasFocus`；
+    3. 可见性兜底：真浏览器里后台页是 hidden（Edge 接管后常把全部报成
+       visible，所以只有“唯一一页可见”才敢认）；
+    4. 都不是 → None。
+
+    `deep=False` 只走第 1 步（外加“只有一页”的直接答案）：旁路滚动每半秒要问一次，
+    不能每半秒为每个标签页开一条 CDP 会话来读焦点/可见性。
     """
     if ctx is None:
-        return fallback
+        return None
     try:
         pages = [pg for pg in ctx.pages if _page_alive(pg)]
     except Exception:
-        pages = []
+        return None
     if not pages:
-        return fallback if _page_alive(fallback) else None
+        return None
+    if len(pages) == 1:
+        return pages[0]                    # 窗口里就一页，它就是当前标签页
 
     titles = _window_titles()
     if titles:
         hit, hit_len = None, 0
-        for page in reversed(pages):      # 标题撞车时优先新开的那个
+        for page in reversed(pages):       # 标题撞车时优先新开的那个
             title = _page_title(page)
-            # 标题可能互相是前缀（“图集” / “图集 2”），取匹配得最长的那个
-            if title and len(title) > hit_len and any(w.startswith(title) for w in titles):
+            if len(title) <= hit_len:      # 标题可能互为前缀，取匹配得最长的那个
+                continue
+            if any(_tab_title_matches(title, w) for w in titles):
                 hit, hit_len = page, len(title)
         if hit is not None:
             return hit
 
-    visible = []
-    for page in reversed(pages):          # 后开的标签页优先
-        state = _page_state(page)
-        if not state:
-            continue
-        if state[1]:                      # hasFocus()：真有焦点的那个
-            return page
-        if state[0] == "visible":
-            visible.append(page)
-    if len(visible) == 1:                 # 只有一页是可见的才敢认（Edge 常把全部报成 visible）
+    if not deep:
+        return None
+
+    states = []
+    for page in reversed(pages):
+        states.append((page, _page_state(page)))
+    focused = [pg for pg, st in states if st and st[1]]
+    if len(focused) == 1:
+        return focused[0]
+    visible = [pg for pg, st in states if st and st[0] == "visible"]
+    if len(visible) == 1:
         return visible[0]
-    if fallback is not None and _page_alive(fallback):
-        return fallback
-    return pages[-1]
+    return None
+
+
+def _page_ctx(page):
+    """页面所属的上下文（拿不到就 None，调用方按“认不出当前标签页”处理）。"""
+    try:
+        return page.context
+    except Exception:
+        return None
+
+
+class _TabWatch:
+    """盯着“当前标签页还是不是我这一页”。
+
+    滚动只作用于当前标签页，所以滚的过程中要隔一会儿问一句：人是不是已经切到别的
+    标签页去了。切走了就停——否则就是在后台偷偷滚一个你看不见的页（后台页的
+    rAF 还会被浏览器节流，看着像卡死）。
+
+    只在**认出别页**时才报变：读不出来（None）当作没变。不能因为一次标题读失败
+    就把滚动掐掉。
+    """
+
+    def __init__(self, ctx, page, every: float = 0.5) -> None:
+        self.ctx = ctx
+        self.page = page
+        self.every = every
+        self.moved = False          # 粘性：一旦切走就一直 True
+        self.announced = False      # “切到别的标签页”这句说过没有（循环和收尾都会问）
+        self._at = 0.0
+
+    def poll(self) -> bool:
+        """人切走了没有。自带节流（每 every 秒才真查一次）。"""
+        if self.moved:
+            return True
+        now = time.time()
+        if now - self._at < self.every:
+            return False
+        self._at = now
+        try:
+            current = _front_page(self.ctx, deep=False)
+        except Exception:                      # noqa: BLE001
+            return False
+        if current is not None and current is not self.page:
+            self.moved = True
+        return self.moved
+
+    def why(self) -> str:
+        """给日志用的一句话：为什么停了。"""
+        return ("你已经切到别的标签页了，这一页先停在原处"
+                "（再按“滚动”滚现在看的那页，或切回来接着滚）")
+
+    def stop_note(self, log) -> None:
+        """切走了就说明一次——滚动循环和收尾都会问它，别记两遍。"""
+        if self.moved and not self.announced:
+            self.announced = True
+            log(self.why())
 
 
 def _maximize(ctx, page, log=None) -> None:
@@ -861,9 +962,15 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
         log(f"按 {cfg.speed}px/s 滚到底约需 {secs} 秒；运行中拖“拖动调速”可随时加减")
     log("开始滚动，可用“暂停/停止”随时中断")
 
+    # 只滚当前标签页：滚的过程中人切走了就停（见 _TabWatch），不在后台空转
+    watch = _TabWatch(_page_ctx(page), page)
     # 上限放宽到 60 分钟：无限下拉的页面高度会长，20 分钟容易半路停
-    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True)
+    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
+                    tab_watch=watch)
     if ctl.stopped:
+        return
+    if watch.moved:
+        watch.stop_note(log)      # 那句“切到别的标签页”循环里报过就不再重复
         return
     final = _page_height(page)
     if final and final != height:
@@ -872,13 +979,13 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
         log(f"已滚到底：页面高度 {final or height}px")
 
 
-def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
+def _rescroll_page(page, cfg: Config, ctl: Controller, log, watch=None) -> None:
     """“再滚一遍”：不重新抓取、不重新合并，从当前位置往下滚到底。
 
     **不回到顶部**：停在哪儿就从哪儿接着走——看到一半想继续看、或中途调过速度
     再走一段，都按你现在的位置来。想从头看先自己滚上去（或按 Home）。
     page 由调用方决定：给的是窗口里正在看的那个标签页（见 _front_page），
-    所以网址栏填什么都不影响它滚哪一页。
+    所以网址栏填什么都不影响它滚哪一页；**人切到别的标签页就停**（见 _TabWatch）。
     """
     try:
         page.bring_to_front()
@@ -901,9 +1008,14 @@ def _rescroll_page(page, cfg: Config, ctl: Controller, log) -> None:
         return
 
     log(f"重新滚动：从当前位置 {int(start_y)}px 往下滚，按当前“滚动速度”滚到底（不回顶部）")
-    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True)
+    watch = watch or _TabWatch(_page_ctx(page), page)
+    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
+                    tab_watch=watch)
     if bar:
         _set_bar(page, bar)          # 恢复合并页左下角的“已合并 N 页 · M 张图”
+    if watch.moved:
+        watch.stop_note(log)      # 那句“切到别的标签页”循环里报过就不再重复
+        return
     if not ctl.stopped:
         log("已重新滚到底")
 
@@ -1048,6 +1160,7 @@ class SideScroller:
         self.log = log or (lambda *_: None)
         self.job_page = job_page          # 任务自己那页：不能同时被旁路滚
         self.page = None
+        self.watch = None                 # 盯“人有没有切到别的标签页”（见 _TabWatch）
         self.state = "idle"               # idle / arming / running / done
         self.speed = 0
         self.paused = False
@@ -1120,6 +1233,9 @@ class SideScroller:
         if not _page_alive(page):
             self._finish("旁路滚动：这页被关掉了，停止")
             return
+        if self.watch is not None and self.watch.poll():
+            self._finish("旁路滚动：" + self.watch.why())
+            return
 
         # 暂停 / 继续：页面里的 rAF 停住但位置留着，继续时从原处接着走
         if not self.ctl.running:
@@ -1173,9 +1289,11 @@ class SideScroller:
 
     # ---------------------------- 内部 ---------------------------- #
     def _begin(self, cfg: Config) -> None:
-        page = _front_page(self.ctx, self.job_page)
-        if not _page_alive(page):
-            self._finish("旁路滚动：窗口里没找到能滚的标签页（点“开始”打开网址，或自己开一页）")
+        # 只认“当前标签页”：认不出就不滚，绝不退回任务那页或随便一页
+        page = _front_page(self.ctx)
+        if page is None:
+            self._finish("旁路滚动：认不出浏览器当前是哪个标签页（窗口里没页面，"
+                         "或标题跟窗口标题对不上）——把要滚的那页点到前台再点“滚动”")
             return
         if page is self.job_page:
             self._finish("旁路滚动：你看的这页正被任务自己滚着，等它跑完")
@@ -1185,6 +1303,7 @@ class SideScroller:
             return
 
         self.page = page
+        self.watch = _TabWatch(self.ctx, page, every=0.6)   # 切页就停（下次泵里就查）
         self.cfg = cfg
         self.speed = self.ctl.speed_or(cfg.speed)
         start_y = _scroll_y(page)
@@ -1605,11 +1724,12 @@ class BrowserSession:
             self._log("没找到能滚的窗口：先在浏览器里打开要滚的网页（或点“开始”打开网址），"
                       "再回来点“重新滚动”")
             return "窗口里还没有页面，没法滚动"
-        page = _front_page(self._ctx, self._page)
+        page = _front_page(self._ctx)
         if page is None:
-            self._log("窗口里没有可滚的页面（标签页都关了），先在浏览器里打开一个网页")
-            return "没有可滚的页面"
-        self._page = page          # 记住这次滚的是哪页，下次认不出前台时还有得退
+            self._log("认不出浏览器当前是哪个标签页（好几个标签页开着，窗口标题又对不上"
+                      "任何一页的标题）：把要滚的那页点到前台，再点“滚动”")
+            return "认不出当前标签页"
+        self._page = page          # 记住这次滚的是哪页（下次开任务时好接上）
         # 装守卫**之前**先念一遍现场：这一行是排查“按空格翻了一屏”的唯一凭据——
         # 滚动器无 / 守卫关 / 监听无，跟“三样都正常却还是跳”是完全不同的两个毛病
         self._log("空格守卫现场（按下空格、还没装）：" + _space_state_text(_space_state(page)))
@@ -1809,8 +1929,13 @@ class App:
         self._fast_key = KeyWatcher(self.VK_RIGHT, self.ARROW_GAP)
         self._keys_after = None          # 全局按键轮询的 after id（关窗口前要取消）
         self._space_warn_at = 0.0        # 空格被前台判定挡掉时提示的限频时间戳
-        self._rc_warn_at = 0.0           # 右键“任务在跑”提示的限频时间戳
         self._rc_busy = False            # 右键那一下还没走完（挡住 messagebox 里的重入）
+        # 任务跑着时点“开始”/ 按右键：不阻塞界面，排一个“等旧任务收尾就开”的请求，
+        # 由 `_pump_pending_start` 在 drain 里接续（see start()）。存 (run_cfg, cfg)。
+        self._pending_start: tuple | None = None
+        self._pending_ctl: Controller | None = None   # 正在收尾的那个任务的控制器
+        self._pending_since = 0.0        # 待启动请求排上的时间（等太久要提醒一句）
+        self._pending_warned = False
         # 空格守卫看护（见 _guard_keeper）：纯数据，跨线程读安全
         self._want_guard = bool(self.cfg.space_pause)
         self._closing = False            # 关窗口了没：看护线程看到它就收工
@@ -2174,6 +2299,9 @@ class App:
                 elif kind == "status":
                     self.status.set(payload)
                 elif kind == "done":
+                    if self._pending_start is not None:
+                        # 有排着等开始的新任务：这条“完成”不刷状态，紧接着就开新的
+                        continue
                     if self.ctl is not None and self.ctl.stopped:
                         continue          # 已点“停止”：状态栏保持“已停止”，别被迟到的消息盖掉
                     if isinstance(payload, tuple):
@@ -2183,6 +2311,8 @@ class App:
                     self._finish(msg, can_rescroll)
         except queue.Empty:
             pass
+        # 任务跑着时点过“开始”：旧任务一收尾就接上（不阻塞界面，见 start()）
+        self._pump_pending_start()
         # 旁路滚动滚到底是浏览器线程自己收的尾（不发“完成”给 UI），按钮得在这里跟上：
         # 滚完了就回到 [滚动]，还在滚就一直是 [暂停]。文本没变时 _sync 什么都不做。
         self._sync_scroll_btn()
@@ -2324,18 +2454,12 @@ class App:
     def _on_right_click(self) -> None:
         """右键命中 = 点一下“开始”。
 
-        任务跑着的时候**不打断**：点“开始”按钮的语义是“先结束上一个再开新的”，
-        但全局右键是随手一按，误触概率太高，所以这时只记一行日志（限频 5 秒）。
-        想换下一篇：先点“停止”（`stop()` 会把 `_busy` 清掉），再右键。
+        任务跑着的时候也照点：语义和按钮完全一致——先让当前任务收尾，收尾完再开
+        新的（见 `start()` 的 `_pending_start`）。这样右键不会“打断”得莫名其妙，
+        也不会两个任务抢同一个 Controller。
         """
         if self._rc_busy:
             return                            # 上一按还在走（比如正弹参数错误的对话框）
-        if self._running():
-            now = time.monotonic()
-            if now - self._rc_warn_at > 5.0:
-                self._rc_warn_at = now
-                self.log("右键：当前任务还在跑，这次不算数（右键不打断在跑的任务；要换一篇先点“停止”）")
-            return
         self._rc_busy = True
         try:
             self.log("右键即开始：等同点了一下“开始”")
@@ -2417,6 +2541,16 @@ class App:
         )
 
     def start(self) -> None:
+        """点“开始”= 打开网址开新任务。
+
+        任务跑着的时候按钮**不灰**（也不再靠“先点停止”）：点下去先让当前任务收尾，
+        收尾完成后再开新的——两种情况界面都不卡：
+        - 当前任务还活着：只发 `request_close()`（滚动循环 / 下载等待最多 0.4 秒就
+          看到它），请求记进 `_pending_start`，`Controller.done` 一置位就由
+          `_pump_pending_start` 接着开。不在 UI 线程里 `wait_done()` 干等。
+        - 没有任务：直接 `_launch()`。
+        浏览器窗口始终复用，新任务在新标签页里跑，上一篇留着。
+        """
         cfg = self._read_config()
         if cfg is None:
             return
@@ -2425,26 +2559,62 @@ class App:
         # 只算一个本地变量，下面真要开跑时才写回界面 / 配置——中途放弃不会白跳一篇。
         run_cfg = self._next_run_config(cfg)
 
-        # 上一个任务还在跑（正在滚 / 正在重新滚动）：先让它收尾。
-        # 浏览器窗口不再关闭——新任务直接复用同一个窗口开个新标签页。
-        if self._busy and self.ctl is not None:
-            self.log("上一个任务还没结束，先结束它（浏览器窗口复用，不新开）")
-            self.status.set("正在结束上一个任务…")
-            try:
-                self.root.update_idletasks()
-            except Exception:
-                pass
-            self.ctl.request_close()
-            if not self.ctl.wait_done(10.0):
-                self.status.set("上一个任务还在结束中，请稍后再点“开始”")
-                self.log("上一个任务还没停下来，请稍后再试")
-                return
+        if self._pending_start is not None:
+            self.log("已经在等上一个任务收尾了，这次不算数（收尾后会自动开始）")
+            return
 
+        if self._running():
+            ctl = self.ctl
+            if ctl is not None and not ctl.done:
+                self._pending_start = (run_cfg, cfg)
+                self._pending_ctl = ctl
+                self._pending_since = time.monotonic()
+                self._pending_warned = False
+                self.status.set("正在结束当前任务，随后开始新的…")
+                self.log("开始：先让当前任务收尾（浏览器窗口复用、不新开），完了直接开这一篇")
+                ctl.request_close()       # 不阻塞：收尾在浏览器线程里走
+                return
+            # 上一个任务其实已经跑完了，只是“完成”消息还没轮到界面：直接开新的
+            self._busy = False
+            self._job_scrolls = False
+
+        self._launch(run_cfg, cfg)
+
+    def _pump_pending_start(self) -> None:
+        """有排着等开始的新任务时，等旧任务真的收尾（`Controller.done`）就接手。
+
+        由 `_drain` 每 120ms 叫一次。旧任务被 `request_close()` 掐掉时浏览器线程
+        不会发“完成”消息（见 `BrowserSession._main` 里 `if ctl.stopped: continue`），
+        所以这里认的是控制器上的事件，不是队列消息。
+        """
+        if self._pending_start is None:
+            return
+        ctl = self._pending_ctl
+        if ctl is not None and not ctl.done:
+            # 正常情况 1 秒内就收尾了（滚动循环 / 下载队列每 0.4 秒看一次停止标志）；
+            # 十秒还在等，说明卡在某个页面请求上——提醒一句，避免看着像没反应。
+            if not self._pending_warned and time.monotonic() - self._pending_since > 10.0:
+                self._pending_warned = True
+                self.log("上一个任务还没停下来（可能卡在打开页面 / 等响应）：它一收尾就开新的，"
+                         "不想等可以点“停止”取消这次排队")
+            return
+        run_cfg, cfg = self._pending_start
+        self._pending_start = None
+        self._pending_ctl = None
+        self._pending_warned = False
+        self._busy = False               # 旧任务已收尾：别让它挡住 _running()
+        self._job_scrolls = False
+        self.log("上一个任务已收尾，接着打开这一篇")
+        self._launch(run_cfg, cfg)
+
+    def _launch(self, run_cfg: Config, cfg: Config | None = None) -> None:
+        """真的把任务交给浏览器线程（新开一个 Controller，界面切到“运行中”）。"""
         save_config(run_cfg)
         self.ctl = Controller()
         self.ctl.set_speed(run_cfg.speed)   # 以界面当前值为准，运行中随时可改
         self.status.set("运行中…")
-        self.start_btn.configure(state="disabled")
+        # 开始按钮**一直可点**：跑着时点它 = 先结束当前任务再开新的（见 start()）。
+        self.start_btn.configure(state="normal")
         self.stop_btn.configure(state="normal")
         self._busy = True
         self._job_scrolls = (run_cfg.page_mode == "scroll")   # 只为“暂停”判断有没有滚动可停
@@ -2452,7 +2622,8 @@ class App:
         # 还是 [滚动]，点一下就能旁路滚你看的那一页。
         self._sync_scroll_btn(force=True)
         self._worker(run_cfg, self.ctl)
-        self._show_run_url(cfg, run_cfg)
+        if cfg is not None:
+            self._show_run_url(cfg, run_cfg)
 
     def _next_run_config(self, cfg: Config) -> Config:
         """勾了“开始前编号 +1”：返回把编号 +1 之后的配置；没勾 / 没编号就原样返回。"""
@@ -2500,7 +2671,7 @@ class App:
         self._busy = True
         self._job_scrolls = True                  # 这个任务本身就是滚动
         self.status.set("滚动中…")
-        self.start_btn.configure(state="disabled")
+        self.start_btn.configure(state="normal")   # 滚着也能点“开始”：先停再开下一篇
         self.stop_btn.configure(state="normal")
         self._sync_scroll_btn(force=True)
         self.log("滚动：从当前位置往下滚你看的那个标签页（不回顶部；不重新抓取、不重新合并）")
@@ -2566,6 +2737,12 @@ class App:
             self.pause_btn.configure(text=want, state="normal")
 
     def stop(self) -> None:
+        if self._pending_start is not None:
+            # “停止”连排着等开始的那一次也一起取消，不然刚按停止又自己开了一篇
+            self._pending_start = None
+            self._pending_ctl = None
+            self._pending_warned = False
+            self.log("已取消等着的下一次开始（“停止”也管排队）")
         if self.ctl is not None and self._running():
             self.ctl.stop()
             self._busy = False

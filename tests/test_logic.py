@@ -65,6 +65,7 @@ class FakePage:
         self.closed = False
         self.visible = "visible"      # document.visibilityState
         self.focused = False          # document.hasFocus()
+        self.title_text = ""          # document.title（认“当前标签页”用，见 app._front_page）
         # 页面内滚动器（__autoScroll）：记下“暂停/速度/停止/空格守卫”最近一次被下发成什么
         self.smooth_paused = None
         self.smooth_speed = None
@@ -102,9 +103,18 @@ class FakePage:
         return types.SimpleNamespace(status=200)
 
     def evaluate(self, script, arg=None):
-        # 右键菜单守卫：记下这份文档里到底装上了没有
+        # 右键菜单守卫：按真实语义“装”一遍，别只记个 True。
+        #   真实页面里这段脚本会看 Window 上的标记决定要不要提前返回；而合并页的
+        #   set_content（document.open）会把监听器全摘掉、Window 对象和自定义属性
+        #   却原样留着。所以“装过标记就跳过”的写法在合并页上会空转 —— 桩必须能
+        #   表达这件事，否则测试永远是绿的（12-02 现场就是这个）。
         if "__wbNoCtxMenu" in script:
-            self.ctx_menu_muted = True
+            if "__wbNoCtxMenuHandler" in script and "removeEventListener" in script:
+                self.ctx_menu_muted = True          # 先撤再挂：不管标记，一定装回
+                self.ctx_menu_flagged = True
+            elif not getattr(self, "ctx_menu_flagged", False):
+                self.ctx_menu_muted = True          # 旧写法：靠标记，只认第一次
+                self.ctx_menu_flagged = True
             return True
         # “重新滚动”挑当前标签页：可见性 / 焦点
         if "visibilityState" in script:
@@ -175,6 +185,10 @@ class FakePage:
 
     def locator(self, selector):
         return FakeLocator(self)
+
+    def title(self):
+        """真 Playwright 的 page.title()：认“当前标签页”全靠它跟窗口标题对（见 app._front_page）。"""
+        return self.title_text
 
     def set_content(self, html, wait_until=None):
         self.ctx.injected = html
@@ -590,14 +604,14 @@ def case_rescroll_front_tab():
 
     # 有焦点的那页优先
     manual.focused = True
-    assert app._front_page(ctx, old) is manual, "应滚有焦点的标签页"
+    assert app._front_page(ctx) is manual, "应滚有焦点的标签页"
     # 窗口不在前台时拿不到焦点，只看可见性（后台标签页是 hidden）
     manual.focused = False
     old.visible = "hidden"
-    assert app._front_page(ctx, old) is manual, "应滚可见的那个标签页"
-    # 全都没线索（比如窗口被最小化）：退回上次任务那页
+    assert app._front_page(ctx) is manual, "应滚可见的那个标签页"
+    # 全都没线索：认不出来就**不猜**（滚动只作用于当前标签页，宁可不动也别滚错页）
     manual.visible = "hidden"
-    assert app._front_page(ctx, old) is old, "没线索时应退回上次任务那页"
+    assert app._front_page(ctx) is None, "认不出当前标签页时要交白卷，不能退回上次任务那页"
 
     # 真的跑一遍：滚的是手动开的那页，上次任务那页一点都不动
     manual.visible = "visible"
@@ -616,6 +630,94 @@ def case_rescroll_front_tab():
     assert msg == "已重新滚动", msg
     assert any("当前正在看的这个标签页" in line for line in logs), logs
     print(f"case_rescroll_front_tab OK 滚动 {ctx.scrolled}")
+
+
+def case_current_tab_only():
+    """滚动只作用于**当前标签页**：认不准就不滚，滚的过程里人切走了就停。
+
+    以前：标题对不上就退回“上次任务那页”，还会 `bring_to_front()` 把标签页切过去，
+    现场看就是“滚动跑到别的标签页上去了”。
+    """
+    ctx = FakeContext(page_height=6000)
+    install_fake(ctx)
+    short = ctx.pages[0]
+    short.title_text = "图集"
+    full = ctx.new_page()
+    full.idx = 2
+    full.title_text = "图集 3744"
+
+    titles = []
+    orig = app._window_titles
+    app._window_titles = lambda: list(titles)
+    try:
+        # 标题可能互为前缀：窗口标题是“图集 3744…”，不能被“图集”这页抢走
+        titles[:] = ["图集 3744和另外 1 个页面 - 个人 - Microsoft Edge"]
+        assert app._front_page(ctx) is full, "应认“图集 3744”，不是前缀相同的那页"
+        titles[:] = ["图集 - 个人 - Microsoft Edge"]
+        assert app._front_page(ctx) is short, "应认“图集”这页"
+        # 都对不上（比如人开着一堆同名页）：交白卷，别猜
+        titles[:] = ["别的页面 - 个人 - Microsoft Edge"]
+        assert app._front_page(ctx) is None, "标题对不上就该返回 None"
+        assert app._front_page(ctx, deep=False) is None, "浅查（旁路每半秒用）同样不猜"
+        # 浏览器尾巴要认得出：Edge / Chrome 的“和另外 N 个页面 - 配置 - 浏览器名”
+        assert app._tab_title_matches("图集 3744", "图集 3744 - 个人 - Microsoft Edge")
+        assert app._tab_title_matches("图集 3744",
+                                      "图集 3744和另外 3 个页面 - 个人 - Microsoft Edge")
+        assert not app._tab_title_matches("图集", "图集 3744 - 个人 - Microsoft Edge"), \
+            "前缀相同但不是同一页，不能算匹配"
+
+        # 认不出当前标签页：不滚，只说明原因
+        sess = app.BrowserSession(lambda *_: None, lambda *_: None)
+        sess._ctx, sess._page = ctx, short
+        logs = []
+        sess._log = logs.append
+        cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
+                         page_mode="scroll", keep_login=True)
+        msg = sess._rescroll_job(cfg, app.Controller())
+        assert msg == "认不出当前标签页", msg
+        assert ctx.scrolled == {}, f"认不出就不该动任何一页：{ctx.scrolled}"
+        assert any("认不出浏览器当前是哪个标签页" in line for line in logs), logs
+
+        # _TabWatch：人切走了才报变；认不出来（None）当作没变
+        titles[:] = ["图集 3744 - 个人 - Microsoft Edge"]
+        watch = app._TabWatch(ctx, full, every=0.0)
+        assert watch.poll() is False, "还在同一页，别乱报"
+        titles[:] = ["图集 - 个人 - Microsoft Edge"]
+        assert watch.poll() is True, "切到别的标签页要报变"
+        assert watch.poll() is True, "报过变就一直是 True（粘性）"
+        titles[:] = ["别的页面 - 个人 - Microsoft Edge"]
+        watch2 = app._TabWatch(ctx, full, every=0.0)
+        assert watch2.poll() is False, "认不出来不算切走（不能因为一次读标题失败就停）"
+
+        # 滚动循环里真的会停：滚轮模式在派发滚轮之前就查，所以一个像素都没动
+        class Switched:
+            """桩：一上来就“人已经切走了”。"""
+
+            def __init__(self):
+                self.said = False
+
+            def poll(self):
+                return True
+
+            def why(self):
+                return "你已经切到别的标签页了，这一页先停在原处"
+
+            def stop_note(self, log):
+                if not self.said:
+                    self.said = True
+                    log(self.why())
+
+        ctx.scrolled.clear()
+        logs2 = []
+        cfg_wheel = app.Config(url="https://a.com/long.html", speed=1000, settle=0,
+                               mode="wheel", page_mode="scroll")
+        app._scroll_through(full, cfg_wheel, app.Controller(), logs2.append,
+                            max_minutes=0.2, tab_watch=Switched())
+        assert ctx.scrolled == {}, f"切页后不该再往下推：{ctx.scrolled}"
+        assert any("切到别的标签页" in line for line in logs2), logs2
+        print("case_current_tab_only OK 认得出 / 认不出 / 切页都按当前标签页来")
+    finally:
+        app._window_titles = orig
 
 
 def case_rescroll_without_job():
@@ -794,6 +896,70 @@ def case_side_scroll_guard():
     assert ctx.scrolled.get(1, 0) == 0, f"任务自己那页不能被旁路动：{ctx.scrolled}"
     assert any("正被任务" in line for line in logs), logs
     print("case_side_scroll_guard OK:", logs[-1])
+
+
+def case_side_scroll_stop_on_switch():
+    """旁路滚动也只听当前标签页：人切到别的页去了就停，别在后台偷偷往下推。"""
+    ctx = FakeContext(page_height=600000)
+    install_fake(ctx)
+    job_page = ctx.pages[0]
+    job_page.title_text = "任务页"
+    front = ctx.new_page()
+    front.idx = 2
+    front.title_text = "图集 3744"
+
+    titles = ["图集 3744 - 个人 - Microsoft Edge"]
+    orig = app._window_titles
+    app._window_titles = lambda: list(titles)
+    try:
+        cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0,
+                         page_mode="merge", keep_login=True)
+        ctl = app.Controller()
+        logs = []
+        side = app.SideScroller(ctx, cfg, ctl, logs.append, job_page=job_page)
+        side.min_gap = 0.0
+        side.at_bottom_secs = 999
+        ctl.pump = side.pump
+
+        ctl.request_side_scroll(cfg)
+        for _ in range(200):
+            ctl.pump()
+            if side.state == "running":
+                break
+            time.sleep(0.01)
+        assert side.state == "running", side.state
+        assert side.page is front, "旁路该滚当前标签页"
+
+        # 人切到任务那页去了：下一个空档就该收手
+        titles[:] = ["任务页 - 个人 - Microsoft Edge"]
+        side.watch.every = 0.0
+        ctl.pump()
+        assert side.state == "done", side.state
+        assert front.smooth_stopped, "切走之后那页的 rAF 必须停掉"
+        assert any("切到别的标签页" in line for line in logs), logs
+        print("case_side_scroll_stop_on_switch OK:", logs[-1])
+
+        # 认不出当前标签页：宁可不滚，也不能退回任务那页去
+        ctx2 = FakeContext(page_height=3000)
+        install_fake(ctx2)
+        busy = ctx2.pages[0]
+        busy.title_text = "任务页"
+        other = ctx2.new_page()
+        other.idx = 2
+        other.title_text = "图集 3744"
+        titles[:] = ["对不上的标题 - 个人 - Microsoft Edge"]
+        ctl2 = app.Controller()
+        logs2 = []
+        side2 = app.SideScroller(ctx2, cfg, ctl2, logs2.append, job_page=busy)
+        side2.min_gap = 0.0
+        ctl2.request_side_scroll(cfg)
+        side2.pump()
+        assert side2.state == "done", side2.state
+        assert ctx2.scrolled == {}, f"认不出当前页就一页都不该动：{ctx2.scrolled}"
+        assert any("认不出浏览器当前是哪个标签页" in line for line in logs2), logs2
+        print("case_side_scroll_stop_on_switch 认不出就不滚 OK")
+    finally:
+        app._window_titles = orig
 
 
 def case_side_scroll_drain():
@@ -1144,6 +1310,15 @@ def case_ctx_menu():
             f"第 {page.idx} 页没装 init script（换文档后守卫会丢）"
     print(f"case_ctx_menu 装上了 {len(pages)} 页")
 
+    # 合并页回归：set_content（document.open）把监听器全摘掉，Window 对象和标记还在。
+    # 这时必须能补回——不能因为“装过标记”就空转。
+    merged = pages[0]
+    assert getattr(merged, "ctx_menu_flagged", False), "合并页之前应该装过一次（标记还在）"
+    merged.ctx_menu_muted = False            # 模拟 document.open 摘掉监听器
+    app._prep_page(merged, cfg)              # set_content 之后走的就是这一步
+    assert merged.ctx_menu_muted, "合并页被 set_content 之后补装没生效（右键菜单会重新弹）"
+    print("case_ctx_menu 合并页被 set_content 之后能补回 OK")
+
     # 关掉“右键即开始”：右键不再是快捷键，菜单该照常弹
     ctx2 = FakeContext()
     install_fake(ctx2)
@@ -1188,10 +1363,12 @@ if __name__ == "__main__":
     case_scroll_only()
     case_rescroll()
     case_rescroll_front_tab()
+    case_current_tab_only()
     case_rescroll_without_job()
     case_rescroll_no_window()
     case_side_scroll()
     case_side_scroll_guard()
+    case_side_scroll_stop_on_switch()
     case_side_scroll_drain()
     case_mode_labels()
     case_keep_tabs()
