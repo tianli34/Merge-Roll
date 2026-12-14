@@ -122,8 +122,9 @@ class Config:
     browser: str = "msedge"      # msedge / chrome / chromium
     keep_login: bool = True
     reset_top: bool = True
-    auto_next: bool = False      # 勾上后点“开始”先把网址里的文章编号 +1 再打开，即每次开始就是下一篇
-    auto_merge_next: bool = True     # 合并下载完、且窗口里标签页 < AUTO_NEXT_MAX_TABS 时，自动接着开下一篇
+    # 没有“开始前编号 +1”这个开关了：每次“开始”/右键**一律**把网址里的文章编号 +1
+    # 再打开（见 App._next_url_config），网址栏里那篇就当作“已经下过的那篇”。
+    auto_merge_next: bool = True     # 合并下载完、且窗口里标签页 < MAX_TABS 时，自动接着开下一篇
     right_click_start: bool = True   # 全局鼠标右键 = 点“开始”
     space_pause: bool = True         # 全局空格 = 暂停 / 继续滚动
     arrow_speed: bool = True         # 全局 ← / → = 减速 / 加速一档（在浏览器里按也算，见 RightClickWatcher）
@@ -1565,7 +1566,7 @@ class BrowserSession:
     """
 
     # 最多保留几个历史标签页：每页 100+ 张图，留太多会把内存吃满
-    MAX_KEPT_PAGES = 6
+    MAX_KEPT_PAGES = 3   # 和界面的标签页上限（App.MAX_TABS）对齐：到 3 个就不再开，这里是兜底
 
     def __init__(self, log, on_finish) -> None:
         self._log = log
@@ -1805,7 +1806,7 @@ class BrowserSession:
     def _tab_count(self):
         """窗口里现在还剩几个标签页（读不到给 None）。**只能在浏览器线程调用**。
 
-        合并下完要不要自动续篇就看它（`App.AUTO_NEXT_MAX_TABS`，见 `_maybe_auto_next`）：
+        合并下完要不要自动续篇就看它（`App.MAX_TABS`，见 `_maybe_auto_next`）：
         每篇 100+ 张图，标签页攒到 3 个就停，别把内存吃满。
         读不到时给 None——调用方按“不续”处理，绝不猜一个 0 出来把窗口堆满。
         """
@@ -1968,8 +1969,8 @@ class App:
         self._busy = False               # 当前有没有任务在跑（跑任务 / 重新滚动都算）
         self._job_scrolls = False        # 这个任务本身是不是在滚页面（“只滚动”/“重新滚动”）
         # 合并下完自动续篇（见 _maybe_auto_next）：_run_cfg 记这次真正开的是哪一篇
-        # （勾着“开始前编号 +1”时和界面上显示的是同一个），_auto_pending 记这次任务
-        # 收尾后该不该接着开下一篇（只有合并模式才续）。
+        # （和界面上显示的是同一个），_auto_pending 记这次任务收尾后该不该接着开
+        # 下一篇（只有合并模式才续）。
         self._run_cfg: Config | None = None
         self._auto_pending = False
         # 收尾时标签页还 >= 3 个 → 不硬续，先把“下次该开的那篇”挂在这里，等窗口里
@@ -2016,7 +2017,6 @@ class App:
             "keep_login": tk.BooleanVar(value=bool(self.cfg.keep_login)),
             "reset_top": tk.BooleanVar(value=bool(self.cfg.reset_top)),
             "whole_first": tk.BooleanVar(value=bool(self.cfg.whole_first)),
-            "auto_next": tk.BooleanVar(value=bool(self.cfg.auto_next)),
             "auto_merge_next": tk.BooleanVar(value=bool(self.cfg.auto_merge_next)),
             "right_click_start": tk.BooleanVar(value=bool(self.cfg.right_click_start)),
             "space_pause": tk.BooleanVar(value=bool(self.cfg.space_pause)),
@@ -2116,10 +2116,10 @@ class App:
             opts, text="整组地址直接排一页", variable=self.vars["whole_first"]
         )
         self.whole_box.pack(side="left", padx=4)
-        self.auto_box = ttk.Checkbutton(
-            opts, text="开始前编号 +1", variable=self.vars["auto_next"]
-        )
-        self.auto_box.pack(side="left", padx=(10, 2))
+        # 没有“开始前编号 +1”这个勾选框了（2026-12-14）：“开始”/右键一律按下一篇走，
+        # 这里只留一行小字说明“这一下会打开哪篇”。
+        ttk.Label(opts, textvariable=self.next_hint, foreground="#888780").pack(
+            side="left", padx=(10, 0))
         # 合并下完自动续篇单独占一行：塞进选项行会把窗口撑宽（见下面 keys_bar 的说明）。
         # 开关只管“要不要自动接着开”，判定条件（标签页数）写在旁边的小字上。
         next_bar = ttk.Frame(root, padding=(10, 0, 10, 4))
@@ -2129,7 +2129,7 @@ class App:
         )
         self.auto_merge_box.pack(side="left", padx=(0, 8))
         ttk.Label(next_bar, text="（合并下载完、窗口里标签页少于 %d 个时自动开编号 +1 那篇）"
-                  % self.AUTO_NEXT_MAX_TABS, foreground="#888780").pack(side="left")
+                  % self.MAX_TABS, foreground="#888780").pack(side="left")
         # 三个全局热键开关单独一行：塞在选项行里会把窗口撑得太宽
         keys_bar = ttk.Frame(root, padding=(10, 0, 10, 4))
         keys_bar.pack(fill="x")
@@ -2160,11 +2160,9 @@ class App:
             self.vars["arrow_speed"].set(False)
         ttk.Label(keys_bar, text="（全局：在浏览器里按也算；← → 每下 %d px/秒）" % self.SPEED_STEP,
                   foreground="#888780").pack(side="left")
-        ttk.Label(opts, textvariable=self.next_hint, foreground="#888780").pack(side="left")
-        # 网址 / 复选框一变就刷新“点开始会打开哪篇”；放在控件都建好之后再挂 trace
-        self.vars["url"].trace_add("write", lambda *_a: self._sync_auto_next())
-        self.vars["auto_next"].trace_add("write", lambda *_a: self._sync_auto_next())
-        self._sync_auto_next()
+        # 网址一变就刷新“点开始会打开哪篇”（始终 +1，没有开关可勾了）
+        self.vars["url"].trace_add("write", lambda *_a: self._sync_next_hint())
+        self._sync_next_hint()
         self._sync_page_mode()
 
         bar = ttk.Frame(root, padding=(10, 2, 10, 2))
@@ -2273,19 +2271,21 @@ class App:
             self.log(f"滚动速度改为 {value}px/s（已生效）")
 
     # ---------------------------- 编号递增 ---------------------------- #
-    def _sync_auto_next(self) -> None:
-        """复选框旁的小字：勾上后直接说清“这一下会打开哪篇”（编号先 +1 再打开）。"""
+    def _sync_next_hint(self) -> None:
+        """网址栏旁的小字：说清“点这一下开始会打开哪篇”（编号一律 +1，没有开关了）。"""
         if not getattr(self, "next_hint", None):
             return
-        if not self.vars["auto_next"].get():
+        url = self.vars["url"].get().strip()
+        if not url:
             self.next_hint.set("")
             return
-        hit = pick_url_number(self.vars["url"].get().strip())
+        hit = pick_url_number(url)
         if hit is None:
-            self.next_hint.set("网址里没有编号")
+            # 不拦人：那种站点（.../list?p=2）本来就没编号可加，原样打开
+            self.next_hint.set("网址里没有编号：原样打开")
             return
         _, number, width = hit
-        self.next_hint.set(f"开始即打开 {number + 1:0{width}d}")
+        self.next_hint.set(f"点开始 = {number + 1:0{width}d}")
 
     # ---------------------------- 模式联动 ---------------------------- #
     @staticmethod
@@ -2404,7 +2404,7 @@ class App:
     ARROW_GAP = 0.08        # 秒：← → 是“按一下跳一档”，连按要能连续生效，所以只挡抖动
     SPEED_STEP = 100        # 每按一下 ← / → 改多少 px/秒
     SPEED_MIN = 20          # 和调速滑块的下限对齐
-    AUTO_NEXT_MAX_TABS = 3  # 窗口里标签页少于这个数才自动续篇（每篇 100+ 张图，留太多吃内存）
+    MAX_TABS = 3  # 窗口里最多留这么多个标签页：自动续篇少于这个数才续，到数了“开始/右键”直接无效
     AUTO_NEXT_PROBE_S = 2.0  # 秒：挂起后隔多久去数一次标签页（_drain 每 120ms 叫，靠这个节流）
 
     def _tick_global_keys(self) -> None:
@@ -2591,15 +2591,6 @@ class App:
                 "如果站点是点击翻页，请把“翻页方式”改回“点击下一页”。",
             )
             return None
-        auto_next = bool(self.vars["auto_next"].get())
-        if require_url and auto_next and bump_url_number(url) is None:
-            _bad(
-                "网址里没有可递增的编号",
-                "“开始前编号 +1”需要网址末尾形如 .../3739.html（或 .../3739_2.html）的数字编号。\n"
-                f"当前网址：{url}\n\n"
-                "不想递增就取消勾选这个复选框。",
-            )
-            return None
         return Config(
             url=url,
             selector=self.vars["selector"].get().strip(),
@@ -2613,15 +2604,14 @@ class App:
             browser=self.vars["browser"].get(),
             keep_login=bool(self.vars["keep_login"].get()),
             reset_top=bool(self.vars["reset_top"].get()),
-            auto_next=auto_next,
             auto_merge_next=bool(self.vars["auto_merge_next"].get()),
             right_click_start=bool(self.vars["right_click_start"].get()),
             space_pause=bool(self.vars["space_pause"].get()),
             arrow_speed=bool(self.vars["arrow_speed"].get()),
         )
 
-    def start(self) -> None:
-        """点“开始”= 打开网址开新任务。
+    def start(self) -> bool:
+        """点“开始”= 打开网址里那篇的**下一篇**（编号一律 +1）。
 
         任务跑着的时候按钮**不灰**（也不再靠“先点停止”）：点下去先让当前任务收尾，
         收尾完成后再开新的——两种情况界面都不卡：
@@ -2630,21 +2620,34 @@ class App:
           `_pump_pending_start` 接着开。不在 UI 线程里 `wait_done()` 干等。
         - 没有任务：直接 `_launch()`。
         浏览器窗口始终复用，新任务在新标签页里跑，上一篇留着。
+
+        **标签页到上限就什么都不做**（`MAX_TABS`，2026-12-14）：窗口里已经 3 个了，
+        再开就是第 4 个——每篇 100+ 张图，攒多了吃内存。这种“没开成”返回 False，
+        右键那边据此不写“已开始”的日志。
         """
+        # 先看标签页，后读参数：到上限时连“网址没填”之类的弹窗都不该弹（右键是热键，
+        # 一弹窗就没法继续按了）。
+        tabs = self._tab_count_now()
+        if tabs is not None and tabs >= self.MAX_TABS:
+            self.status.set(f"标签页已满 {self.MAX_TABS} 个 · 先关掉一个再点开始")
+            self.log(f"标签页到上限了（窗口里 {tabs} 个，最多留 {self.MAX_TABS} 个）："
+                     f"这次“开始 / 右键”不算数，先关掉一个标签页再点")
+            return False
+
         cfg = self._read_config()
         if cfg is None:
-            return
+            return False
 
-        # 勾了“开始前编号 +1”：先把编号推进一格，本次就打开下一篇。
+        # 网址栏里那篇当作“已经下过的那篇”：本次一律打开它的编号 +1。
         # 只算一个本地变量，下面真要开跑时才写回界面 / 配置——中途放弃不会白跳一篇。
-        run_cfg = self._next_run_config(cfg)
-        # “下完自动下一篇”开着：点开始 = 开下一篇（不勾“开始前编号 +1”也一样），
-        # 避免下完随手右键/点开始又把同一页重开一遍（见 _advance_if_continuing）
-        run_cfg = self._advance_if_continuing(run_cfg)
+        run_cfg = self._next_url_config(cfg)
+        if run_cfg.url != cfg.url:
+            self.log(f"编号 +1：{cfg.url.rsplit('/', 1)[-1]} → "
+                     f"{run_cfg.url.rsplit('/', 1)[-1]}")
 
         if self._pending_start is not None:
             self.log("已经在等上一个任务收尾了，这次不算数（收尾后会自动开始）")
-            return
+            return False
 
         if self._running():
             ctl = self.ctl
@@ -2656,37 +2659,20 @@ class App:
                 self.status.set("正在结束当前任务，随后开始新的…")
                 self.log("开始：先让当前任务收尾（浏览器窗口复用、不新开），完了直接开这一篇")
                 ctl.request_close()       # 不阻塞：收尾在浏览器线程里走
-                return
+                return True
             # 上一个任务其实已经跑完了，只是“完成”消息还没轮到界面：直接开新的
             self._busy = False
             self._job_scrolls = False
 
         self._launch(run_cfg, cfg)
+        return True
 
-    def _advance_if_continuing(self, cfg: Config) -> Config:
-        """“下完自动下一篇”开着时，点开始也按“下一篇”走（不勾“开始前编号 +1”也一样）。
-
-        界面上那条网址平时就停在**上一篇**（没勾 +1 时程序不会自己推进），照它开
-        就是原地重开同一页——下完一篇随手右键/点开始，连着几次就是三篇一模一样，
-        自动续篇刚推进的下一篇还会被这次手动开始顶掉。
-
-        只改“界面网址 == 上次真正打开的那篇”这一种情况（说明用户没换篇）：
-        - 换成了别的网址 → 原样开，用户就是要那一篇；
-        - 自动续篇没开 / 不是合并模式 → 原样开（重跑这篇就靠这个）。
-        """
-        if not self.vars["auto_merge_next"].get() or cfg.page_mode != "merge":
-            return cfg
-        last = self._run_cfg
-        if last is None or cfg.url != last.url:
-            return cfg
-        nxt = bump_url_number(last.url)
-        if nxt is None:
-            return cfg
-        self.vars["url"].set(nxt)
-        self.log(f"上次打开的就是 {last.url.rsplit('/', 1)[-1]}：这次开下一篇 "
-                 f"{nxt.rsplit('/', 1)[-1]}（“下完自动下一篇”开着时，点开始 = 下一篇；"
-                 "想重跑这篇先取消勾选它）")
-        return replace(cfg, url=nxt)
+    def _tab_count_now(self) -> int | None:
+        """窗口里现在有几个网页；数不出来返回 None（别拿探失败去拦人）。"""
+        try:
+            return existing_page_count()
+        except Exception:                      # noqa: BLE001
+            return None
 
     def _pump_pending_start(self) -> None:
         """有排着等开始的新任务时，等旧任务真的收尾（`Controller.done`）就接手。
@@ -2740,10 +2726,15 @@ class App:
         if cfg is not None:
             self._show_run_url(cfg, run_cfg)
 
-    def _next_run_config(self, cfg: Config) -> Config:
-        """勾了“开始前编号 +1”：返回把编号 +1 之后的配置；没勾 / 没编号就原样返回。"""
-        if not cfg.auto_next:
-            return cfg
+    def _next_url_config(self, cfg: Config) -> Config:
+        """本次要打开的配置：网址里的编号一律 +1（“开始前编号 +1”那个开关已经去掉）。
+
+        网址栏里那篇就当“已经下过的那篇”，所以点一次就是下一篇——下完随手点开始 /
+        右键也不会把同一页重开一遍。
+
+        网址里没有可递增的编号（比如 .../list?p=2）就原样打开：那种站点本来就没编号
+        可加，不能因为没开关了就把它挡在门外（`_sync_next_hint` 会写小字说明）。
+        """
         next_url = bump_url_number(cfg.url)
         return cfg if next_url is None else replace(cfg, url=next_url)
 
@@ -2751,11 +2742,7 @@ class App:
         """任务已经交给浏览器线程：把界面上的网址换成“正在打开的这篇”。"""
         if run_cfg.url == cfg.url:
             return
-        self.vars["url"].set(run_cfg.url)     # 触发 trace，小字变成“开始即打开 3744”
-        self.log(
-            f"本次打开 {run_cfg.url.rsplit('/', 1)[-1]}"
-            f"（界面原来填的是 {cfg.url.rsplit('/', 1)[-1]}）"
-        )
+        self.vars["url"].set(run_cfg.url)     # 触发 trace，小字跟着变成“点开始 = 3745”
 
     def _worker(self, cfg: Config, ctl: Controller) -> None:
         """把任务交给常驻浏览器线程（UI 线程只排队，不碰 Playwright 对象）。"""
@@ -2903,12 +2890,12 @@ class App:
 
         只认“这一次是合并任务、而且正常跑完”：
 
-        - 下一次开哪篇：这次真正打开的那篇（`_run_cfg.url`）编号 +1，和勾着
-          “开始前编号 +1”再点一次“开始”是同一篇；勾没勾那个开关都按这个走，
-          否则自动续篇会原地重开同一篇；
-        - 标签页数：用浏览器线程在收尾那一刻数的（`tabs`），**不少于 3 个就挂起**
-          ——每篇 100+ 张图，攒太多标签页吃内存；挂起后由 `_resume_when_tabs_free`
-          每 2 秒探一次，你关到少于 3 个它就自己接着开，不用回来点“开始”；
+        - 下一次开哪篇：这次真正打开的那篇（`_run_cfg.url`）编号 +1——和手动点
+          一次“开始”结果一样（`_next_url_config` 也是 +1），所以两条路不会打架；
+        - 标签页数：用浏览器线程在收尾那一刻数的（`tabs`），**不少于 `MAX_TABS`
+          个就挂起**——每篇 100+ 张图，攒太多标签页吃内存；挂起后由
+          `_resume_when_tabs_free` 每 2 秒探一次，你关到少于 3 个它就自己接着开，
+          不用回来点“开始”；
         - 点过“停止”、还在等上一个任务收尾（`_pending_start`）、出错收尾，都不续。
 
         `tabs` 给 None（读不到）时也先挂起：等探测拿到真实数字再决定。
@@ -2928,22 +2915,23 @@ class App:
             self.log("自动下一篇：网址里没有可递增的编号，这次不续（点“开始”还是这一篇）")
             return False
         nxt_cfg = replace(last, url=nxt)
-        if tabs is None or tabs >= self.AUTO_NEXT_MAX_TABS:
+        if tabs is None or tabs >= self.MAX_TABS:
             # 不放弃，挂起来等：人可能就在旁边关标签页，关到少于 3 个就自己接着开
             self._auto_deferred = nxt_cfg
             self._deferred_n = tabs
             self._tab_probe_at = time.monotonic()      # 从现在起隔 2 秒探一次
-            self.vars["url"].set(nxt)                  # 界面先跟着走：手动“开始”也是这一篇
-            save_config(nxt_cfg)                       # 配置一起跟上：挂着关掉程序，下次也从这篇续
+            # 网址栏**留在刚下完那篇**（别先跳到下一篇，2026-12-14）：现在点一次“开始”
+            # 一律 +1，框里要是提前写了 3742，手动开始就飞到 3743 去了。配置也别动，
+            # 挂起时关掉程序，下次打开从 3741 续上还是 3742。
             shown = "读不到" if tabs is None else f"{tabs} 个"
-            self.log(f"下载完成，窗口里 {shown}标签页（不少于 {self.AUTO_NEXT_MAX_TABS} 个）："
-                     f"先挂起，关到少于 {self.AUTO_NEXT_MAX_TABS} 个就自动打开下一篇 "
+            self.log(f"下载完成，窗口里 {shown}标签页（不少于 {self.MAX_TABS} 个）："
+                     f"先挂起，关到少于 {self.MAX_TABS} 个就自动打开下一篇 "
                      f"{nxt.rsplit('/', 1)[-1]}；点“停止”或取消勾选可结束等待")
-            self.status.set(f"已下完 · 等标签页少于 {self.AUTO_NEXT_MAX_TABS} 个就继续")
+            self.status.set(f"已下完 · 等标签页少于 {self.MAX_TABS} 个就继续")
             self.stop_btn.configure(state="normal")    # 空闲时也让它能用来取消等待
             return False
         self.vars["url"].set(nxt)             # 界面上的网址跟着走（下次手动“开始”也从这篇续）
-        self.log(f"下载完成，窗口里 {tabs} 个标签页（< {self.AUTO_NEXT_MAX_TABS}）："
+        self.log(f"下载完成，窗口里 {tabs} 个标签页（< {self.MAX_TABS}）："
                  f"自动打开下一篇 {nxt.rsplit('/', 1)[-1]}（和点“开始”一样）")
         self._busy = False
         self._job_scrolls = False
@@ -2983,11 +2971,11 @@ class App:
             self.log("等续篇时发现浏览器窗口已经不在了（0 个标签页）：不再自动续，"
                      "点“开始”会重新开窗口")
             return
-        if n >= self.AUTO_NEXT_MAX_TABS:
+        if n >= self.MAX_TABS:
             if n != self._deferred_n:   # 只在数字变了时写一行，别每 2 秒刷屏
                 self._deferred_n = n
                 self.log(f"还在等：窗口里 {n} 个标签页，关到少于 "
-                         f"{self.AUTO_NEXT_MAX_TABS} 个就自动接着开")
+                         f"{self.MAX_TABS} 个就自动接着开")
             return
         run_cfg = self._auto_deferred
         self._auto_deferred = None

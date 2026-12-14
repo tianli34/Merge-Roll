@@ -22,7 +22,7 @@ with open(_cfg_path, "w", encoding="utf-8") as fh:
         "url": "https://www.nnao.cc/Articles/Content/3739.html", "selector": "text=下一页",
         "pages": 21, "distance": 3000, "speed": 598, "settle": 1.5, "mode": "js",
         "page_mode": "merge", "whole_first": True, "browser": "msedge",
-        "keep_login": False, "reset_top": True, "auto_next": True,
+        "keep_login": False, "reset_top": True,
     }, fh, ensure_ascii=False)
 
 root = tk.Tk()
@@ -239,51 +239,57 @@ try:
 finally:
     app.App._worker = _orig_worker
 
-# “开始前编号 +1”：勾上后点“开始”直接打开下一篇（编号先 +1 再打开），勾选即时生效
+# 编号一律 +1（2026-12-14：“开始前编号 +1”的勾选框撤掉了，不需要再决定要不要跳）：
+# 网址栏里那篇当作“已经下过的那篇”，点“开始”/右键永远打开它的下一篇
+assert "auto_next" not in ui.vars, "勾选框撤了，不该还留着一个没人看的变量"
+assert not hasattr(ui, "auto_box"), "界面上不该再有“开始前编号 +1”"
 started.clear()
 ui._busy = True
 ui.ctl.mark_done()                   # 上一个任务已收尾，别让 start 白等
 ui.vars["keep_login"].set(False)
-ui.vars["auto_next"].set(True)
 ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
 root.update()
 assert "3740" in ui.next_hint.get(), ui.next_hint.get()
 seen = []
 app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
 try:
-    ui.start()
+    assert ui.start() is True
 finally:
     app.App._worker = _orig_worker
-assert seen and seen[-1].endswith("/3740.html"), f"勾选后本次就该打开 3740，实际 {seen}"
+assert seen and seen[-1].endswith("/3740.html"), f"点开始就该开下一篇 3740，实际 {seen}"
 assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
 assert json.load(open(_cfg_path, encoding="utf-8"))["url"].endswith("/3740.html"), "打开的这篇要写进配置"
 assert "3741" in ui.next_hint.get(), ui.next_hint.get()
-print("auto next OK:", ui.next_hint.get())
+assert "编号 +1" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+print("always +1 OK:", ui.next_hint.get())
 
-# 不勾选：仍旧打开框里那篇，界面不动
-ui._busy = False                     # 没有真任务在跑，别让 start 去等上一个收尾
-ui.vars["auto_next"].set(False)
-ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
-root.update()
+# 再点一次：接着 +1（没有“重开这一篇”这种分支了）
+ui._busy = False
+ui.ctl = None
 seen.clear()
 app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
 try:
     ui.start()
 finally:
     app.App._worker = _orig_worker
-assert seen and seen[-1].endswith("/3739.html"), f"不勾选就该原样打开 3739，实际 {seen}"
-assert ui.vars["url"].get().endswith("/3739.html"), ui.vars["url"].get()
-print("auto next off OK:", ui.vars["url"].get())
+assert [u.rsplit("/", 1)[-1] for u in seen] == ["3741.html"], seen
+assert ui.vars["url"].get().endswith("/3741.html"), ui.vars["url"].get()
+print("always +1 twice OK:", ui.vars["url"].get())
 
-# 网址里没有编号：勾着只给提示，取消勾选提示就消失
-ui.vars["auto_next"].set(True)
+# 网址里没有编号（.../list?p=2）：原样打开，不再弹窗拦人（那种站点本来就没编号）
+ui._busy = False
+ui.ctl = None
 ui.vars["url"].set("https://a.com/x/list?id=2")
 root.update()
 assert "没有编号" in ui.next_hint.get(), ui.next_hint.get()
-ui.vars["auto_next"].set(False)
-root.update()
-assert ui.next_hint.get() == "", ui.next_hint.get()
-print("auto next hint OK")
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui.start()
+finally:
+    app.App._worker = _orig_worker
+assert seen and seen[-1].endswith("list?id=2"), f"没编号就原样打开：{seen}"
+print("no number opens as typed OK")
 
 # 全局快捷键：右键 = 开始、空格 = 暂停 / 继续（都走同一条轮询链）
 class _FakeKey:
@@ -359,9 +365,8 @@ finally:
 assert seen, "旧任务收尾后右键那次“开始”要接上"
 print("right click queues next run OK")
 
-# 任务跑着时点“开始”，而界面网址还停在正在跑的那篇（没勾“开始前编号 +1”）：
-# 排队的那次必须开下一篇 —— 照界面网址排会把同一页再开一遍，还吞掉自动续篇。
-ui.vars["auto_next"].set(False)
+# 任务跑着时点“开始”：排队的那次按 +1 算（网站在跑 3739，排 3740）。
+# 网址栏要等真的开跑才跳（`_show_run_url`），排队时先不动。
 ui.vars["auto_merge_next"].set(True)
 ui.vars["page_mode"].set(app.PAGE_MODES[2])
 ui._sync_page_mode()
@@ -372,7 +377,7 @@ ui._pending_ctl = None
 ui._busy = True
 ui.ctl = app.Controller()
 _queued_ctl = ui.ctl
-ui._run_cfg = ui._read_config()          # 正在跑的就是 3739（界面第二段再改成 3900）
+ui._run_cfg = ui._read_config()          # 正在跑的就是 3739
 _logged = []
 _orig_log = ui.log
 ui.log = lambda text: _logged.append(str(text))
@@ -383,8 +388,8 @@ finally:
 assert ui._pending_start is not None
 _queued = ui._pending_start[0]
 assert _queued.url.endswith("/3740.html"), f"排队该开下一篇：{_queued.url}"
-assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
-assert any("这次开下一篇" in t for t in _logged), _logged
+assert ui.vars["url"].get().endswith("/3739.html"), "还没开跑，网址栏先别跳"
+assert any("编号 +1" in t for t in _logged), _logged
 _queued_ctl.mark_done()
 seen.clear()
 app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
@@ -393,9 +398,10 @@ try:
 finally:
     app.App._worker = _orig_worker
 assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
+assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
 print("queued start opens next, not same page OK")
 
-# 但界面换成了别的篇（用户就想开那篇）：照输入的网址排队，不擅自推进
+# 界面换成了别的篇也一样 +1（用户选的语义：网址栏永远当“已经下过的那篇”）
 ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3900.html")
 root.update()
 ui._pending_start = None
@@ -403,16 +409,16 @@ ui._pending_ctl = None
 ui._busy = True
 ui.ctl = app.Controller()
 _other_ctl = ui.ctl
-ui.start()
+assert ui.start() is True
 assert ui._pending_start is not None
-assert ui._pending_start[0].url.endswith("/3900.html"), ui._pending_start[0]
-assert ui.vars["url"].get().endswith("/3900.html"), ui.vars["url"].get()
+assert ui._pending_start[0].url.endswith("/3901.html"), ui._pending_start[0]
 _other_ctl.mark_done()
 ui._pending_start = None
 ui._pending_ctl = None
-print("queued start keeps a different url OK")
+ui._busy = False
+print("queued start bumps a freshly typed url too OK")
 
-# 空闲时点“开始 / 右键”也一样：自动续篇开着就开下一篇（不勾“开始前编号 +1”）
+# 空闲时点“开始 / 右键”也一样：一律下一篇
 ui._pending_start = None
 ui._pending_ctl = None
 ui._busy = False
@@ -428,9 +434,9 @@ finally:
     app.App._worker = _orig_worker
 assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
 assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
-print("idle start opens next while auto-next on OK")
+print("idle start opens next OK")
 
-# 关掉“下完自动下一篇”：点开始还是打开界面这篇（想重跑同一篇就靠这个）
+# 关掉“下完自动下一篇”只影响自动续篇：手动点“开始”照样 +1（那个开关不是“重开这篇”）
 ui.vars["auto_merge_next"].set(False)
 ui._busy = False
 ui.ctl = None
@@ -443,9 +449,9 @@ try:
     ui.start()
 finally:
     app.App._worker = _orig_worker
-assert [u.rsplit("/", 1)[-1] for u in seen] == ["3739.html"], seen
+assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
 ui.vars["auto_merge_next"].set(True)
-print("idle start keeps same page while auto-next off OK")
+print("manual start still +1 while auto-next off OK")
 
 # 开关关掉：右键不触发，但仍在轮询（否则重新勾上时要等下一次按下才认）
 ui._busy = False
@@ -476,6 +482,43 @@ finally:
     ui._rc_busy = False
 assert not seen, "右键处理没走完时不该重入"
 print("right click reentry guard OK")
+
+# 标签页上限（2026-12-14）：窗口里已经有 3 个了，“开始”和右键都无效，只写一行日志。
+# 每篇 100+ 张图，攒多了吃内存——到上限就该让人先去关标签页，而不是接着开第 4 个。
+assert app.App.MAX_TABS == 3, app.App.MAX_TABS
+_orig_count = app.existing_page_count
+ui._pending_start = None
+ui._pending_ctl = None
+ui._busy = False
+ui.ctl = None
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
+root.update()
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    app.existing_page_count = lambda: app.App.MAX_TABS
+    assert ui.start() is False, "到上限了“开始”不该开新的"
+    assert not seen, f"到上限了还开：{seen}"
+    ui._drain()
+    assert "标签页到上限了" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+    assert "已满" in ui.status.get(), ui.status.get()
+    # 右键走同一条路，一样无效
+    ui.vars["right_click_start"].set(True)
+    ui._right.hit = 1
+    _tick_once()
+    assert not seen, f"到上限了右键也不该开：{seen}"
+    # 关掉一个（剩 2 个）→ 立刻能开，而且照旧 +1
+    app.existing_page_count = lambda: app.App.MAX_TABS - 1
+    ui._busy = False
+    ui.ctl = None
+    assert ui.start() is True
+    assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
+finally:
+    app.App._worker = _orig_worker
+    app.existing_page_count = _orig_count
+ui._busy = False
+ui.ctl = None
+print("tab cap blocks start OK")
 
 # 全局空格 = 暂停 / 继续：必须和“暂停”按钮走同一条路（只停滚动，不管下载）
 ui._space = _FakeKey()
@@ -790,10 +833,12 @@ assert not _next, f"标签页够了别硬开：{_next}"
 assert "先挂起" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
 assert ui._auto_deferred is not None, "得挂着，等标签页腾出来"
 assert ui._auto_deferred.url.endswith("/3740.html"), ui._auto_deferred
-assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
+# 挂起时网址栏 / 配置都**留在刚下完那篇**：现在点一次“开始”一律 +1，框里要是提前写了
+# 3740，手动开始就飞到 3741、把挂着的这篇跳过去了
+assert ui.vars["url"].get().endswith("/3739.html"), ui.vars["url"].get()
 assert "等标签页少于 3 个就继续" in ui.status.get(), ui.status.get()
-assert json.load(open(app.CONFIG_PATH, encoding="utf-8"))["url"].endswith("/3740.html"), \
-    "挂起时配置也要跟上下一篇"
+assert json.load(open(app.CONFIG_PATH, encoding="utf-8"))["url"].endswith("/3739.html"), \
+    "挂起时配置别提前跳到下一篇"
 print("auto next defers at 3 tabs OK")
 
 # 2b) 还是 >= 3 个 → 继续等；数字没变不刷屏，变了才写一行
@@ -825,6 +870,22 @@ assert ui._auto_deferred is None, "续上之后挂起要清掉，别再续第二
 _flush_log()
 assert "标签页腾出来了（现在 2 个）" in ui.log_text.get("1.0", "end")
 print("auto next resumes when tabs free OK")
+
+# 2c2) 挂起期间手动点“开始”：开的就是挂着的下一篇（网址栏还停在 3739，+1 = 3740），
+# 不会因为框里没动就开成别的，也不会把挂起的那篇丢掉
+app.existing_page_count = lambda: 2
+_run_one("完成 · 页面留在窗口里", 3)
+assert ui._auto_deferred is not None
+ui._tab_probe_at = time.monotonic()      # 别让这一拍的 _drain 顺手把续篇探出来
+started.clear()
+app.App._worker = _fake_worker
+try:
+    assert ui.start() is True
+finally:
+    app.App._worker = _orig_worker
+assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
+assert ui._auto_deferred is None, "手动开了，挂起的那次要作废"
+print("manual start during deferral opens the deferred one OK")
 
 # 2d) 等的时候窗口没了（0 个标签页）→ 取消挂起，别自己重开窗口
 app.existing_page_count = lambda: 0
