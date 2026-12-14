@@ -359,6 +359,94 @@ finally:
 assert seen, "旧任务收尾后右键那次“开始”要接上"
 print("right click queues next run OK")
 
+# 任务跑着时点“开始”，而界面网址还停在正在跑的那篇（没勾“开始前编号 +1”）：
+# 排队的那次必须开下一篇 —— 照界面网址排会把同一页再开一遍，还吞掉自动续篇。
+ui.vars["auto_next"].set(False)
+ui.vars["auto_merge_next"].set(True)
+ui.vars["page_mode"].set(app.PAGE_MODES[2])
+ui._sync_page_mode()
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
+root.update()
+ui._pending_start = None
+ui._pending_ctl = None
+ui._busy = True
+ui.ctl = app.Controller()
+_queued_ctl = ui.ctl
+ui._run_cfg = ui._read_config()          # 正在跑的就是 3739（界面第二段再改成 3900）
+_logged = []
+_orig_log = ui.log
+ui.log = lambda text: _logged.append(str(text))
+try:
+    ui.start()
+finally:
+    ui.log = _orig_log
+assert ui._pending_start is not None
+_queued = ui._pending_start[0]
+assert _queued.url.endswith("/3740.html"), f"排队该开下一篇：{_queued.url}"
+assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
+assert any("这次开下一篇" in t for t in _logged), _logged
+_queued_ctl.mark_done()
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui._drain()
+finally:
+    app.App._worker = _orig_worker
+assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
+print("queued start opens next, not same page OK")
+
+# 但界面换成了别的篇（用户就想开那篇）：照输入的网址排队，不擅自推进
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3900.html")
+root.update()
+ui._pending_start = None
+ui._pending_ctl = None
+ui._busy = True
+ui.ctl = app.Controller()
+_other_ctl = ui.ctl
+ui.start()
+assert ui._pending_start is not None
+assert ui._pending_start[0].url.endswith("/3900.html"), ui._pending_start[0]
+assert ui.vars["url"].get().endswith("/3900.html"), ui.vars["url"].get()
+_other_ctl.mark_done()
+ui._pending_start = None
+ui._pending_ctl = None
+print("queued start keeps a different url OK")
+
+# 空闲时点“开始 / 右键”也一样：自动续篇开着就开下一篇（不勾“开始前编号 +1”）
+ui._pending_start = None
+ui._pending_ctl = None
+ui._busy = False
+ui.ctl = None
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
+root.update()
+ui._run_cfg = ui._read_config()          # 上次下完的就是 3739
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui.start()
+finally:
+    app.App._worker = _orig_worker
+assert [u.rsplit("/", 1)[-1] for u in seen] == ["3740.html"], seen
+assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
+print("idle start opens next while auto-next on OK")
+
+# 关掉“下完自动下一篇”：点开始还是打开界面这篇（想重跑同一篇就靠这个）
+ui.vars["auto_merge_next"].set(False)
+ui._busy = False
+ui.ctl = None
+ui.vars["url"].set("https://www.nnao.cc/Articles/Content/3739.html")
+root.update()
+ui._run_cfg = ui._read_config()
+seen.clear()
+app.App._worker = lambda self, cfg, ctl: seen.append(cfg.url)
+try:
+    ui.start()
+finally:
+    app.App._worker = _orig_worker
+assert [u.rsplit("/", 1)[-1] for u in seen] == ["3739.html"], seen
+ui.vars["auto_merge_next"].set(True)
+print("idle start keeps same page while auto-next off OK")
+
 # 开关关掉：右键不触发，但仍在轮询（否则重新勾上时要等下一次按下才认）
 ui._busy = False
 ui.vars["right_click_start"].set(False)

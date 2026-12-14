@@ -2638,6 +2638,9 @@ class App:
         # 勾了“开始前编号 +1”：先把编号推进一格，本次就打开下一篇。
         # 只算一个本地变量，下面真要开跑时才写回界面 / 配置——中途放弃不会白跳一篇。
         run_cfg = self._next_run_config(cfg)
+        # “下完自动下一篇”开着：点开始 = 开下一篇（不勾“开始前编号 +1”也一样），
+        # 避免下完随手右键/点开始又把同一页重开一遍（见 _advance_if_continuing）
+        run_cfg = self._advance_if_continuing(run_cfg)
 
         if self._pending_start is not None:
             self.log("已经在等上一个任务收尾了，这次不算数（收尾后会自动开始）")
@@ -2659,6 +2662,31 @@ class App:
             self._job_scrolls = False
 
         self._launch(run_cfg, cfg)
+
+    def _advance_if_continuing(self, cfg: Config) -> Config:
+        """“下完自动下一篇”开着时，点开始也按“下一篇”走（不勾“开始前编号 +1”也一样）。
+
+        界面上那条网址平时就停在**上一篇**（没勾 +1 时程序不会自己推进），照它开
+        就是原地重开同一页——下完一篇随手右键/点开始，连着几次就是三篇一模一样，
+        自动续篇刚推进的下一篇还会被这次手动开始顶掉。
+
+        只改“界面网址 == 上次真正打开的那篇”这一种情况（说明用户没换篇）：
+        - 换成了别的网址 → 原样开，用户就是要那一篇；
+        - 自动续篇没开 / 不是合并模式 → 原样开（重跑这篇就靠这个）。
+        """
+        if not self.vars["auto_merge_next"].get() or cfg.page_mode != "merge":
+            return cfg
+        last = self._run_cfg
+        if last is None or cfg.url != last.url:
+            return cfg
+        nxt = bump_url_number(last.url)
+        if nxt is None:
+            return cfg
+        self.vars["url"].set(nxt)
+        self.log(f"上次打开的就是 {last.url.rsplit('/', 1)[-1]}：这次开下一篇 "
+                 f"{nxt.rsplit('/', 1)[-1]}（“下完自动下一篇”开着时，点开始 = 下一篇；"
+                 "想重跑这篇先取消勾选它）")
+        return replace(cfg, url=nxt)
 
     def _pump_pending_start(self) -> None:
         """有排着等开始的新任务时，等旧任务真的收尾（`Controller.done`）就接手。
@@ -2725,8 +2753,8 @@ class App:
             return
         self.vars["url"].set(run_cfg.url)     # 触发 trace，小字变成“开始即打开 3744”
         self.log(
-            f"“开始前编号 +1”：本次直接打开 {run_cfg.url.rsplit('/', 1)[-1]}"
-            f"（跳过 {cfg.url.rsplit('/', 1)[-1]}）"
+            f"本次打开 {run_cfg.url.rsplit('/', 1)[-1]}"
+            f"（界面原来填的是 {cfg.url.rsplit('/', 1)[-1]}）"
         )
 
     def _worker(self, cfg: Config, ctl: Controller) -> None:
