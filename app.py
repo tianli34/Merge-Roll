@@ -1834,7 +1834,14 @@ class BrowserSession:
         try:
             if self._browser is not None and not self._browser.is_connected():
                 return False
-            _ = self._ctx.pages     # 窗口被手动关掉后，这里会抛 TargetClosedError
+            _ = self._ctx.pages
+            # is_connected() 和 ctx.pages 都是 Playwright 在 Python 侧的缓存值：
+            # 窗口在空闲时被关掉以后它们还是旧样子（不会抛 TargetClosedError），
+            # 要到下一次真发命令（比如 new_page）才发现。这里读一次 cookies 做
+            # 真正的往返探测——浏览器没了会抛 TargetClosedError。
+            probe = getattr(self._ctx, "cookies", None)
+            if callable(probe):
+                probe()
             return True
         except Exception:
             return False
@@ -1933,37 +1940,30 @@ class BrowserSession:
             elif not self._alive():
                 self._log("上一个浏览器窗口已经关掉了，重新打开一个")
                 self._close_browser()
-
-        if self._ctx is None:
-            try:
-                self._browser, self._ctx, self._owned, reused = _launch(
-                    self._p, cfg, self._log, headless
-                )
-            except Exception as exc:
-                _explain_launch_error(exc, self._log)
-                raise
-            self._key = key
-            if reused:
-                # 接的是上次没关掉的窗口：它现在的标签页可能是用户正在看的合并页，
-                # 不能占用，新开一个标签页干活。
-                self._log("在新标签页里打开这篇（原来的标签页留着不动）")
-                page = self._ctx.new_page()
-                try:
-                    page.bring_to_front()
-                except Exception:
-                    pass
             else:
-                page = _pick_page(self._ctx)
-            self._page = page
-            _prep_pages(self._ctx, cfg)    # 窗口里已有的页：右键不弹菜单 + 空格归工具
-            return page
+                page = self._open_in_existing(cfg)
+                if page is not None:
+                    return page
+                # 窗口刚好在 _alive() 和 new_page() 之间没了：_open_in_existing 已经把
+                # 旧连接断开，下面按“重新打开一个窗口”接着跑
+        return self._launch_new(cfg, key, headless)
 
-        # 复用同一个窗口：新开一个标签页，上一篇留着不动（可以回头对照）。
-        # 旧标签页攒太多会把内存吃满，超过上限时由 _keep_old() 关掉最老的。
-        self._log("复用已打开的浏览器窗口（新标签页打开这篇，上一篇留在后面）")
-        old, self._page = self._page, None
-        page = self._ctx.new_page()
+    def _open_in_existing(self, cfg: Config):
+        """在复用的窗口里新开一个标签页跑这篇；窗口已经没了就返回 None（并断开旧连接）。"""
+        old = self._page
+        try:
+            page = self._ctx.new_page()
+        except Exception as exc:                      # noqa: BLE001
+            # 窗口在空闲时被关掉后，Playwright 的 is_connected()/pages 还报旧值（缓存），
+            # new_page() 这一下才是真发现：别把这一下当“运行出错”扔掉，断开重开一个。
+            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+            self._log(f"新标签页没开成（{exc.__class__.__name__}: {detail}）："
+                      "上一个浏览器窗口已经关掉了，重新打开一个")
+            self._page = None
+            self._close_browser()
+            return None
         self._page = page
+        self._log("复用已打开的浏览器窗口（新标签页打开这篇，上一篇留在后面）")
         self._keep_old(old)
         try:
             page.bring_to_front()      # 新页切到前台，不然可能被旧标签挡住
@@ -1978,6 +1978,31 @@ class BrowserSession:
                 pass
         _prep_page(page, cfg)
         _prep_pages(self._ctx, cfg)     # 后台留着的旧标签页也一样（切过去按空格同样不翻页）
+        return page
+
+    def _launch_new(self, cfg: Config, key: tuple, headless: bool):
+        """起一个新窗口（或接上桌面上还活着的那个），并开好这次任务用的页面。"""
+        try:
+            self._browser, self._ctx, self._owned, reused = _launch(
+                self._p, cfg, self._log, headless
+            )
+        except Exception as exc:
+            _explain_launch_error(exc, self._log)
+            raise
+        self._key = key
+        if reused:
+            # 接的是上次没关掉的窗口：它现在的标签页可能是用户正在看的合并页，
+            # 不能占用，新开一个标签页干活。
+            self._log("在新标签页里打开这篇（原来的标签页留着不动）")
+            page = self._ctx.new_page()
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+        else:
+            page = _pick_page(self._ctx)
+        self._page = page
+        _prep_pages(self._ctx, cfg)    # 窗口里已有的页：右键不弹菜单 + 空格归工具
         return page
 
     def _keep_old(self, old) -> None:

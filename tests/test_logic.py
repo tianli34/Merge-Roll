@@ -233,6 +233,15 @@ class FakeContext:
         self.pages.append(page)
         return page
 
+    def cookies(self):
+        """BrowserSession._alive() 的往返探测：真窗口关了这里会抛 TargetClosedError。"""
+        if self.closed:
+            raise RuntimeError("Target page, context or browser has been closed")
+        return []
+
+    def clear_cookies(self):
+        pass
+
     def close(self):
         self.closed = True
 
@@ -1359,6 +1368,55 @@ def case_ctx_menu():
     print("case_ctx_menu 拿不到页面也不炸 OK")
 
 
+def case_window_closed_while_idle():
+    """空闲时窗口被关掉：is_connected()/pages 还报旧值，别当成还活着去 new_page。
+
+    现场（2026-12-15 17:03）：上一批下完、窗口被关掉后再点“开始”，日志写“复用已打开的
+    浏览器窗口”，紧接着 TargetClosedError: BrowserContext.new_page ... has been closed，
+    任务报错、浏览器被丢弃，而不是自己重开一个。
+    """
+    cfg = app.Config(url="https://fake.local/1.html", pages=1, distance=300,
+                     speed=3000, settle=0, keep_login=False)
+    ctl = app.Controller()
+
+    # 1) 缓存状态看着活着（is_connected=True、pages 非空），往返探测 cookies() 抛错 → 必须判死
+    ctx = FakeContext()
+    ctx.closed = True                      # 窗口已经没了，但 pages 列表还在（Playwright 缓存）
+    stale_browser = types.SimpleNamespace(is_connected=lambda: True, close=lambda: None)
+    logs = []
+    sess = app.BrowserSession(logs.append, lambda *_: None)
+    sess._ctx, sess._browser, sess._page = ctx, stale_browser, ctx.pages[0]
+    sess._key = sess._key_for(cfg, False)
+    assert sess._alive() is False, "往返探测失败（窗口没了）必须判死"
+
+    # 2) 就算探测漏过去了、new_page 那一下才炸：要断开重开，不能把异常扔给任务
+    class BoomCtx(FakeContext):
+        def new_page(self):
+            raise RuntimeError("BrowserContext.new_page: Target page, context or browser has been closed")
+
+    boom = BoomCtx()
+    fresh = FakeContext()
+    fresh_browser = types.SimpleNamespace(is_connected=lambda: True, close=lambda: None)
+    logs2 = []
+    sess2 = app.BrowserSession(logs2.append, lambda *_: None)
+    sess2._p = FakePlaywright(boom)
+    sess2._ctx, sess2._browser, sess2._page = boom, stale_browser, boom.pages[0]
+    sess2._key = sess2._key_for(cfg, False)
+
+    real_launch = app._launch
+    app._launch = lambda p, cfg_, log, headless: (fresh_browser, fresh, False, False)
+    try:
+        page = sess2._acquire(cfg, ctl, False)
+    finally:
+        app._launch = real_launch
+    assert page is fresh.pages[0], "应该在新窗口里拿到页面"
+    assert sess2._ctx is fresh and sess2._browser is fresh_browser, "旧连接要断开、换成新窗口"
+    joined = "\n".join(logs2)
+    assert "新标签页没开成" in joined and "重新打开一个" in joined, logs2
+    assert "复用已打开的浏览器窗口" not in joined, "没复用成功就不该先写“复用”"
+    print("case_window_closed_while_idle OK")
+
+
 if __name__ == "__main__":
     case_basic()
     case_new_tab()
@@ -1388,6 +1446,7 @@ if __name__ == "__main__":
     case_side_scroll_drain()
     case_mode_labels()
     case_keep_tabs()
+    case_window_closed_while_idle()
     case_live_speed()
     case_right_click()
     case_space_key()
