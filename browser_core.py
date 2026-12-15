@@ -44,6 +44,32 @@ def paged_url(url: str, index: int) -> str:
     return f"{base}_{index:0{width}d}.{ext}" if width else f"{base}_{index}.{ext}"
 
 
+def _tab_label(page, fallback: str = "") -> str:
+    """日志里给“目标标签页”起个名字：优先页面标题，其次网址，都没有才用 fallback。
+
+    滚动日志要写清“现在滚的是哪个标签页”，不然同一串日志里开着好几页时分不清
+    是哪一页在动。返回带书名号的一句（如「合并页 · 3744」）；实在认不出返回
+    空串，由调用方决定怎么措辞。
+    """
+    title = ""
+    try:
+        title = str(page.title() or "").strip()
+    except Exception:                      # noqa: BLE001
+        title = ""
+    if title:
+        return f"「{title}」"
+    try:
+        url = str(page.url or "").strip()
+    except Exception:                      # noqa: BLE001
+        url = ""
+    if url and not url.startswith(("about:", "data:")):
+        short = url.split("://", 1)[-1]
+        if len(short) > 70:
+            short = short[:67] + "..."
+        return f"「{short}」"
+    return f"「{fallback}」" if fallback else ""
+
+
 # --------------------------------------------------------------------------- #
 # 浏览器动作
 # --------------------------------------------------------------------------- #
@@ -715,7 +741,7 @@ def _scroll_through(page, cfg: Config, ctl: Controller, log, max_minutes: float 
     try:
         if (merged or _use_smooth(cfg)) and installed:
             if merged and not _use_smooth(cfg):
-                log("合并页改用“脚本滚动”逐帧推进（滚轮模式会一阶一阶跳，看着像图片在抖）")
+                log(f"{_tab_label(page)}改用“脚本滚动”逐帧推进（滚轮模式会一阶一阶跳，看着像图片在抖）")
             _scroll_through_js(page, cfg, ctl, log, max_minutes, follow_pending,
                                pending_budget, no_progress, tab_watch)
         else:
@@ -801,14 +827,14 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
                 if idle >= 2.0 and frames >= 0 and frames == last_frames:
                     # rAF 只在页面可见时跑：窗口被最小化/完全遮住时浏览器会停掉它，
                     # 这时页面根本不会动，换滚轮（CDP 输入不受可见性限制）继续。
-                    log("页面 2 秒没动且动画被浏览器挂起（窗口在后台或被遮住），改用鼠标滚轮继续")
+                    log(f"{_tab_label(page)}页面 2 秒没动且动画被浏览器挂起（窗口在后台或被遮住），改用鼠标滚轮继续")
                     _smooth_stop(page)
                     remain = max(0.5, (deadline - time.time()) / 60.0)
                     _scroll_through_wheel(page, cfg, ctl, log, remain, follow_pending,
                                           pending_budget, no_progress, tab_watch)
                     return
                 if idle >= 20.0:
-                    log("滚了 20 秒页面纹丝不动：多半是内容放在内部容器里滚（window 不滚），"
+                    log(f"{_tab_label(page)}滚了 20 秒页面纹丝不动：多半是内容放在内部容器里滚（window 不滚），"
                         "或页面拦了滚动事件；换成“鼠标滚轮”再试，仍不行就只能手动拖滚动条")
                     return
             else:
@@ -819,7 +845,7 @@ def _scroll_through_js(page, cfg: Config, ctl: Controller, log, max_minutes: flo
             time.sleep(tick)
     finally:
         _smooth_stop(page)
-    log("到达滚动时限，停止")
+    log(f"{_tab_label(page)}到达滚动时限，停止")
 
 
 def _scroll_through_wheel(page, cfg: Config, ctl: Controller, log, max_minutes: float = 20.0,
@@ -863,7 +889,7 @@ def _scroll_through_wheel(page, cfg: Config, ctl: Controller, log, max_minutes: 
         if last_y is not None and abs(y - last_y) < 1:
             idle += tick
             if idle >= 20.0:
-                log("滚了 20 秒页面纹丝不动：多半是内容放在内部容器里滚（window 不滚），"
+                log(f"{_tab_label(page)}滚了 20 秒页面纹丝不动：多半是内容放在内部容器里滚（window 不滚），"
                     "或页面拦了滚轮事件；仍不行就只能手动拖滚动条")
                 return
         else:
@@ -883,7 +909,7 @@ def _scroll_through_wheel(page, cfg: Config, ctl: Controller, log, max_minutes: 
                 return
         if not ctl.sleep(tick):
             return
-    log("到达滚动时限，停止")
+    log(f"{_tab_label(page)}到达滚动时限，停止")
 
 
 def _click_next(ctx, page, cfg: Config, ctl: Controller, log):

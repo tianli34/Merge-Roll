@@ -121,24 +121,30 @@ assert ui.ctl.has_side_scroll(), "点[滚动]应把旁路请求交给浏览器�
 assert str(ui.pause_btn.cget("text")) == "暂停", ui.pause_btn.cget("text")
 print("scroll first OK")
 
-# 旁路正在滚的时候按 [暂停]：定住那页，说明里要写清下载照常
+# 旁路正在滚的时候按 [暂停]：定住那页，说明里要写清下载照常、停的是哪个标签页
 ui.ctl.side_active = True
+ui.ctl.side_scroll_label = "「图集 3744」"
 ui.toggle_pause()
 ui._drain()
 root.update()
 assert not ui.ctl.running, "旁路在滚时暂停要生效"
 assert str(ui.pause_btn.cget("text")) == "滚动", ui.pause_btn.cget("text")
 assert "已暂停滚动" in ui.status.get(), ui.status.get()
-assert "下载" in ui.log_text.get("1.0", "end")
-# 再按一次：继续滚动，下载本来就没停过
+log_text = ui.log_text.get("1.0", "end")
+assert "下载" in log_text
+assert "「图集 3744」" in log_text, f"暂停日志要写清目标标签页：{log_text}"
+# 再按一次：继续滚动，下载本来就没停过，目标标签页照旧写上
 ui.toggle_pause()
 ui._drain()
 root.update()
 assert ui.ctl.running
 assert str(ui.pause_btn.cget("text")) == "暂停"
-assert "下载本来就没停过" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+log_text = ui.log_text.get("1.0", "end")
+assert "下载本来就没停过" in log_text, log_text
+assert "「图集 3744」 从原处接着走" in log_text, log_text
 print("pause during side scroll OK:", ui.status.get())
 ui.ctl.side_active = False
+ui.ctl.side_scroll_label = ""
 ui._busy = False
 ui.ctl = None                         # 清掉旁路残留，别影响后面的用例
 

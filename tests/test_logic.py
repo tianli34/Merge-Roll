@@ -554,6 +554,9 @@ def case_scroll_only():
     assert ctx.scrolled.get(1, 0) >= 3000 - 860, ctx.scrolled
     assert any("只滚动模式" in line for line in logs), logs
     assert any("已滚到底" in line for line in logs), logs
+    assert any("「fake.local/p1」" in line for line in logs), \
+        f"滚动日志要写清目标标签页（没标题就用网址）：{logs}"
+    assert ctl.job_scroll_label == "", f"滚完要把目标标签页清掉：{ctl.job_scroll_label!r}"
     assert any("任务结束" in line for line in logs), "滚完应自己结束：" + str(logs)
     assert not ctl.stopped, "滚到底不该等用户点“停止”"
     assert elapsed < 3, f"滚完应立刻返回，实际 {elapsed:.2f}s"
@@ -566,6 +569,7 @@ def case_rescroll():
     install_fake(ctx)
     page = ctx.pages[0]
     page._y = 1000                     # 停在半中间：点滚动应该从这儿接着走
+    page.title_text = "图集 3744"
     logs = []
     ctl = app.Controller()
     cfg = app.Config(url="https://a.com/long.html", speed=30000, settle=0,
@@ -579,6 +583,8 @@ def case_rescroll():
     assert page._y == 3000 - 860, f"应停在底部，实际 {page._y}"
     assert any("重新滚动" in line for line in logs), logs
     assert any("已重新滚到底" in line for line in logs), logs
+    assert any("「图集 3744」" in line for line in logs), f"日志要写明滚的是哪个标签页：{logs}"
+    assert ctl.job_scroll_label == "", f"滚完要把目标标签页清掉：{ctl.job_scroll_label!r}"
     print(f"case_rescroll OK 滚动 {ctx.scrolled}")
 
     # 已经在底部：不硬滚，也不回顶部，只提示一句
@@ -586,11 +592,13 @@ def case_rescroll():
     install_fake(ctx2)
     pg2 = ctx2.pages[0]
     pg2._y = 3000 - 860
+    pg2.title_text = "图集 3745"
     logs2 = []
     app._rescroll_page(pg2, cfg, app.Controller(), logs2.append)
     assert ctx2.scrolled.get(1, 0) == 0, ctx2.scrolled
     assert pg2._y == 3000 - 860, f"已经在底部就不该动它（更不该回顶部），实际 {pg2._y}"
     assert any("已经在最底部" in line for line in logs2), logs2
+    assert any("「图集 3745」" in line for line in logs2), f"底部提示也要写明标签页：{logs2}"
     print("case_rescroll 已在底部 OK")
 
 
@@ -799,6 +807,7 @@ def case_side_scroll():
     job_page.visible = "hidden"
     front = ctx.new_page()                  # 用户正在看的那页
     front.idx = 2
+    front.title_text = "图集 3744"
     front.focused = True
     front.visible = "visible"
 
@@ -830,6 +839,8 @@ def case_side_scroll():
     assert ctx.scrolled.get(2, 0) >= 6000 - 860, f"前台那页该被滚到底：{ctx.scrolled}"
     assert ctx.scrolled.get(1, 0) == 0, f"下载那页一点都不能动：{ctx.scrolled}"
     assert any("旁路滚动" in line for line in logs), logs
+    assert any("「图集 3744」" in line for line in logs), f"旁路日志要写明滚的是哪页：{logs}"
+    assert ctl.side_scroll_label == "", f"滚完要把目标标签页清掉：{ctl.side_scroll_label!r}"
     print(f"case_side_scroll OK 滚动 {ctx.scrolled}")
 
     # ---- 暂停 / 调速要“立刻”生效（不用等任务跑完）----
@@ -839,6 +850,7 @@ def case_side_scroll():
     busy.visible = "hidden"
     watch = ctx2.new_page()
     watch.idx = 2
+    watch.title_text = "图集 3744"
     watch.focused = True
     watch.visible = "visible"
 
@@ -856,6 +868,8 @@ def case_side_scroll():
             break
         time.sleep(0.01)
     assert side2.state == "running", side2.state
+    assert ctl2.scroll_target() == "「图集 3744」", \
+        f"Controller 要能报出当前滚的标签页：{ctl2.scroll_target()!r}"
 
     ctl2.pause()
     time.sleep(0.02)
@@ -884,6 +898,7 @@ def case_side_scroll_guard():
     ctx = FakeContext(page_height=3000)
     install_fake(ctx)
     only = ctx.pages[0]
+    only.title_text = "任务页"
     logs = []
     ctl = app.Controller()
     cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0)
@@ -895,6 +910,7 @@ def case_side_scroll_guard():
     assert side.state == "done", side.state
     assert ctx.scrolled.get(1, 0) == 0, f"任务自己那页不能被旁路动：{ctx.scrolled}"
     assert any("正被任务" in line for line in logs), logs
+    assert any("「任务页」" in line for line in logs), f"日志要写明是哪一页：{logs}"
     print("case_side_scroll_guard OK:", logs[-1])
 
 

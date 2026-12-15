@@ -42,6 +42,7 @@ from browser_core import (
     _smooth_stop,
     _space_ctx_script,
     _space_guard,
+    _tab_label,
     _to_top,
     _use_smooth,
     _viewport_center,
@@ -180,6 +181,11 @@ class Controller:
         self._side = None
         self._side_lock = threading.Lock()
         self.side_active = False       # 旁路滚动正在跑（只用来把日志说清楚）
+        # 滚动作用在哪个标签页（带书名号的名字，如「合并页 · 3744」）：纯字符串，
+        # 浏览器线程写、UI 线程读——UI 线程绝不碰 Page 对象。暂停 / 继续 / 调速
+        # 的日志靠它写清“动的是哪一页”。
+        self.job_scroll_label = ""     # 任务自己那页（只滚动 / 重新滚动 / 翻页滚动）
+        self.side_scroll_label = ""    # 旁路滚动那页（你看的那页）
 
     def pause(self) -> None:
         """只暂停滚动：页面里那条滚动定住，下载队列一点没动。"""
@@ -226,6 +232,18 @@ class Controller:
     def running(self) -> bool:
         """滚动是否放行（False = 已暂停滚动）。下载侧不读这个。"""
         return self._scroll.is_set()
+
+    def scroll_target(self) -> str:
+        """现在滚动作用在哪个标签页（给日志用；认不出返回空串）。
+
+        job / side 两个名字都来自浏览器线程（纯字符串），UI 线程读它不会碰
+        Playwright 对象；两边都在滚就都列出来。
+        """
+        labels = []
+        for label in (self.job_scroll_label, self.side_scroll_label):
+            if label and label not in labels:
+                labels.append(label)
+        return "、".join(labels)
 
     @property
     def stopped(self) -> bool:
@@ -887,10 +905,11 @@ class _TabWatch:
     就把滚动掐掉。
     """
 
-    def __init__(self, ctx, page, every: float = 0.5) -> None:
+    def __init__(self, ctx, page, every: float = 0.5, label: str = "") -> None:
         self.ctx = ctx
         self.page = page
         self.every = every
+        self.label = label          # 被盯的那页叫什么（写进日志）
         self.moved = False          # 粘性：一旦切走就一直 True
         self.announced = False      # “切到别的标签页”这句说过没有（循环和收尾都会问）
         self._at = 0.0
@@ -912,8 +931,9 @@ class _TabWatch:
         return self.moved
 
     def why(self) -> str:
-        """给日志用的一句话：为什么停了。"""
-        return ("你已经切到别的标签页了，这一页先停在原处"
+        """给日志用的一句话：为什么停了（带上是哪一页停的）。"""
+        who = self.label or "这一页"
+        return (f"你已经切到别的标签页了，{who}先停在原处"
                 "（再按“滚动”滚现在看的那页，或切回来接着滚）")
 
     def stop_note(self, log) -> None:
@@ -955,21 +975,26 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
     if ctl.stopped:
         return
 
-    log("不翻页、不改动页面，直接滚到底（一直滚到没有新内容为止）")
+    label = _tab_label(page, fallback="当前标签页")
+    ctl.job_scroll_label = label
+    log(f"不翻页、不改动页面，{label}直接滚到底（一直滚到没有新内容为止）")
     view = _window_metrics(page)
     height = _page_height(page)
     size_note = f"，可视区域 {view[0]}×{view[1]}" if view else ""
-    log(f"页面高度 {height}px{size_note}")
+    log(f"{label}页面高度 {height}px{size_note}")
     if height:
         secs = round(height / max(1, int(cfg.speed)), 1) or 0.1
         log(f"按 {cfg.speed}px/s 滚到底约需 {secs} 秒；运行中拖“拖动调速”可随时加减")
-    log("开始滚动，可用“暂停/停止”随时中断")
+    log(f"开始滚动：{label}，可用“暂停/停止”随时中断")
 
     # 只滚当前标签页：滚的过程中人切走了就停（见 _TabWatch），不在后台空转
-    watch = _TabWatch(_page_ctx(page), page)
+    watch = _TabWatch(_page_ctx(page), page, label=label)
     # 上限放宽到 60 分钟：无限下拉的页面高度会长，20 分钟容易半路停
-    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
-                    tab_watch=watch)
+    try:
+        _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
+                        tab_watch=watch)
+    finally:
+        ctl.job_scroll_label = ""
     if ctl.stopped:
         return
     if watch.moved:
@@ -977,9 +1002,9 @@ def _run_scroll(page, cfg: Config, ctl: Controller, log) -> None:
         return
     final = _page_height(page)
     if final and final != height:
-        log(f"已滚到底：页面高度从 {height}px 增长到 {final}px（懒加载内容已展开）")
+        log(f"已滚到底：{label}页面高度从 {height}px 增长到 {final}px（懒加载内容已展开）")
     else:
-        log(f"已滚到底：页面高度 {final or height}px")
+        log(f"已滚到底：{label}页面高度 {final or height}px")
 
 
 def _rescroll_page(page, cfg: Config, ctl: Controller, log, watch=None) -> None:
@@ -1002,25 +1027,30 @@ def _rescroll_page(page, cfg: Config, ctl: Controller, log, watch=None) -> None:
     except Exception:
         bar = ""
 
+    label = _tab_label(page, fallback="当前标签页")
     start_y = _scroll_y(page)
     bottom = _bottom_gap(page)
     if bottom is not None and start_y >= bottom - 4:
-        log("这一页已经在最底部，没东西可滚（想从头看：先手动滚上去，或按 Home）")
+        log(f"这一页已经在最底部，没东西可滚：{label}（想从头看：先手动滚上去，或按 Home）")
         if bar:
             _set_bar(page, bar)
         return
 
-    log(f"重新滚动：从当前位置 {int(start_y)}px 往下滚，按当前“滚动速度”滚到底（不回顶部）")
-    watch = watch or _TabWatch(_page_ctx(page), page)
-    _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
-                    tab_watch=watch)
+    ctl.job_scroll_label = label
+    log(f"重新滚动：{label} 从当前位置 {int(start_y)}px 往下滚，按当前“滚动速度”滚到底（不回顶部）")
+    watch = watch or _TabWatch(_page_ctx(page), page, label=label)
+    try:
+        _scroll_through(page, cfg, ctl, log, max_minutes=60.0, follow_pending=True,
+                        tab_watch=watch)
+    finally:
+        ctl.job_scroll_label = ""
     if bar:
         _set_bar(page, bar)          # 恢复合并页左下角的“已合并 N 页 · M 张图”
     if watch.moved:
         watch.stop_note(log)      # 那句“切到别的标签页”循环里报过就不再重复
         return
     if not ctl.stopped:
-        log("已重新滚到底")
+        log(f"已重新滚到底：{label}")
 
 
 def _page_height(page) -> int:
@@ -1031,20 +1061,25 @@ def _page_height(page) -> int:
 
 
 def _process_page(page, cfg: Config, ctl: Controller, log, n: int, total: int) -> None:
-    log(f"—— 第 {n}/{total} 页，滚动 {cfg.distance}px（{cfg.speed}px/s）——")
+    label = _tab_label(page, fallback="当前标签页")
+    log(f"—— 第 {n}/{total} 页 {label}，滚动 {cfg.distance}px（{cfg.speed}px/s）——")
     _prep_page(page, cfg)        # 翻页 / 新标签页打开的这份文档也要装上（右键 + 空格）
     if cfg.reset_top:
         _to_top(page)
         ctl.sleep(0.15)
 
     start_y = _scroll_y(page)
-    scroll_page(page, cfg, ctl)
+    ctl.job_scroll_label = label
+    try:
+        scroll_page(page, cfg, ctl)
+    finally:
+        ctl.job_scroll_label = ""
     if ctl.stopped:
         return
 
     moved = _scroll_y(page) - start_y
     if cfg.distance >= 200 and moved <= 1:
-        log("提示：页面几乎没有滚动。若站点内层容器在滚动，可把“滚动方式”改成 js")
+        log(f"提示：{label} 页面几乎没有滚动。若站点内层容器在滚动，可把“滚动方式”改成 js")
 
 
 def scroll_page(page, cfg: Config, ctl: Controller) -> None:
@@ -1163,6 +1198,7 @@ class SideScroller:
         self.log = log or (lambda *_: None)
         self.job_page = job_page          # 任务自己那页：不能同时被旁路滚
         self.page = None
+        self.label = ""                   # 旁路滚的是哪页（日志里写清目标标签页）
         self.watch = None                 # 盯“人有没有切到别的标签页”（见 _TabWatch）
         self.state = "idle"               # idle / arming / running / done
         self.speed = 0
@@ -1193,9 +1229,14 @@ class SideScroller:
         if self.state in ("arming", "running"):
             if self.page is not None:
                 _smooth_stop(self.page)
-            self.log("旁路滚动：任务收尾了，这页先停下")
+            self.log(f"旁路滚动：任务收尾了，{self._who()} 先停下")
         self.state = "done"
         self.ctl.side_active = False
+        self.ctl.side_scroll_label = ""
+
+    def _who(self) -> str:
+        """日志里“目标标签页”的称呼：认出来了就用标题，没有就说目标标签页。"""
+        return self.label or "目标标签页"
 
     def pump(self) -> None:
         """由 Controller.sleep() 在每个空档里调；不看调用频率，自己节流。"""
@@ -1214,7 +1255,7 @@ class SideScroller:
             if now < self.arm_at:
                 return
             if not _smooth_start(self.page, self.speed, 0):
-                self._finish("旁路滚动：这页启动不了脚本滚动，先用滚轮自己看")
+                self._finish(f"旁路滚动：{self._who()} 启动不了脚本滚动，先用滚轮自己看")
                 return
             self.state = "running"
             self.last_y = _scroll_y(self.page)
@@ -1224,17 +1265,17 @@ class SideScroller:
                 # 放在起步前会把“按下重新滚动”到“真的开始滚”这段拖长
                 self._menu_muted = True
                 _mute_menu(self.page, self.cfg)
-            self.log(f"旁路滚动：已起步（{self.speed}px/s）——下载照常，暂停 / 调速立刻生效")
+            self.log(f"旁路滚动：{self._who()} 已起步（{self.speed}px/s）——下载照常，暂停 / 调速立刻生效")
             return
 
         if self.state != "running":
             return
         if self.ctl.stopped:
-            self._finish("旁路滚动：已停止")
+            self._finish(f"旁路滚动：{self._who()} 已停止")
             return
         page = self.page
         if not _page_alive(page):
-            self._finish("旁路滚动：这页被关掉了，停止")
+            self._finish(f"旁路滚动：{self._who()} 被关掉了，停止")
             return
         if self.watch is not None and self.watch.poll():
             self._finish("旁路滚动：" + self.watch.why())
@@ -1264,7 +1305,7 @@ class SideScroller:
         y = _scroll_y(page)
         bottom = _bottom_gap(page)
         if bottom is None:
-            self._finish("旁路滚动：读不到页面高度（页面在跳转？），先停")
+            self._finish(f"旁路滚动：{self._who()} 读不到页面高度（页面在跳转？），先停")
             return
 
         if y >= bottom - 4:
@@ -1273,7 +1314,7 @@ class SideScroller:
                 self.bottom_seen = bottom
                 self.at_from = now
             elif self.at_from is not None and now - self.at_from >= self.at_bottom_secs:
-                self._finish("旁路滚动：已滚到底")
+                self._finish(f"旁路滚动：{self._who()} 已滚到底")
             self.last_y = y
             self.still_from = None
             return
@@ -1283,8 +1324,8 @@ class SideScroller:
             if self.still_from is None:
                 self.still_from = now
             elif now - self.still_from >= self.still_secs:
-                self._finish("旁路滚动：滚了 20 秒页面纹丝不动，先停（内容可能在内部容器里滚，"
-                             "或标签页切到后台被浏览器挂了动画）")
+                self._finish(f"旁路滚动：{self._who()} 滚了 20 秒页面纹丝不动，先停"
+                             "（内容可能在内部容器里滚，或标签页切到后台被浏览器挂了动画）")
                 return
         else:
             self.still_from = None
@@ -1292,35 +1333,35 @@ class SideScroller:
 
     # ---------------------------- 内部 ---------------------------- #
     def _begin(self, cfg: Config) -> None:
+        self.label = ""
         # 只认“当前标签页”：认不出就不滚，绝不退回任务那页或随便一页
         page = _front_page(self.ctx)
         if page is None:
             self._finish("旁路滚动：认不出浏览器当前是哪个标签页（窗口里没页面，"
                          "或标题跟窗口标题对不上）——把要滚的那页点到前台再点“滚动”")
             return
+        label = _tab_label(page, fallback="你看的那页")
         if page is self.job_page:
-            self._finish("旁路滚动：你看的这页正被任务自己滚着，等它跑完")
+            self._finish(f"旁路滚动：{label} 正被任务自己滚着，等它跑完")
             return
         if not _smooth_install(page):
-            self._finish("旁路滚动：这页装不上脚本滚动（站点限制），先用滚轮自己看")
+            self._finish(f"旁路滚动：{label} 装不上脚本滚动（站点限制），先用滚轮自己看")
             return
 
         self.page = page
-        self.watch = _TabWatch(self.ctx, page, every=0.6)   # 切页就停（下次泵里就查）
+        self.label = label
+        self.ctl.side_scroll_label = label
+        self.watch = _TabWatch(self.ctx, page, every=0.6, label=label)   # 切页就停（下次泵里就查）
         self.cfg = cfg
         self.speed = self.ctl.speed_or(cfg.speed)
         start_y = _scroll_y(page)
         bottom = _bottom_gap(page)
         if bottom is not None and start_y >= bottom - 4:
-            self.log("旁路滚动：这页已经在最底部，可能没东西可滚（想从头看先手动滚上去）")
+            self.log(f"旁路滚动：{label} 已经在最底部，可能没东西可滚（想从头看先手动滚上去）")
         self.state = "arming"
         # 不回顶部了，就不用再等排版：下一个空档（≤50ms）直接起步
         self.arm_at = time.time()
-        try:
-            name = str(page.title() or "").strip()
-        except Exception:                          # noqa: BLE001
-            name = ""
-        self.log(f"旁路滚动：{name or '你看的那页'} —— 从当前位置 {int(start_y)}px 按 "
+        self.log(f"旁路滚动：{label} —— 从当前位置 {int(start_y)}px 按 "
                  f"{self.speed}px/s 往下滚（不回顶部；下载不停，暂停 / 调速立刻生效）")
 
     def _finish(self, msg: str) -> None:
@@ -1329,6 +1370,7 @@ class SideScroller:
             _arm_space(self.page, self.cfg)   # 守卫按热键开关留着，不还给浏览器
         self.state = "done"
         self.ctl.side_active = False
+        self.ctl.side_scroll_label = ""
         self.log(msg)
 
 
@@ -1355,7 +1397,9 @@ def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
         # 主任务干完了，但你看的那页还在滚：等它滚完再收尾，这样暂停 / 调速 / 停止
         # 对它照样有效（收尾太早，按钮就都灰了，那页会变成没人管的自动滚动）。
         if side.pending() and not ctl.stopped:
-            log("下载 / 翻页这边收尾了，先把“重新滚动”那页滚到底（暂停 / 调速 / 停止照旧可用）")
+            who = side.label or "（目标标签页）"
+            log(f"下载 / 翻页这边收尾了，先把“重新滚动”那页 {who} 滚到底"
+                "（暂停 / 调速 / 停止照旧可用）")
             while side.pending() and not ctl.stopped:
                 if not ctl.sleep(0.1):
                     break
@@ -1374,7 +1418,7 @@ def _run_job_body(ctx, page, cfg: Config, log, ctl: Controller, headless: bool):
     if cfg.page_mode == "scroll":
         _run_scroll(page, cfg, ctl, log)
         if not ctl.stopped:
-            log("只滚动任务结束：页面滚到底就停在原处，窗口不关；"
+            log(f"只滚动任务结束：{_tab_label(page, fallback='当前标签页')} 页面滚到底就停在原处，窗口不关；"
                 "要下一篇就点“开始”（新标签页打开，这页留着）")
         return page
 
@@ -1760,12 +1804,15 @@ class BrowserSession:
         # 滚动器无 / 守卫关 / 监听无，跟“三样都正常却还是跳”是完全不同的两个毛病
         self._log("空格守卫现场（按下空格、还没装）：" + _space_state_text(_space_state(page)))
         _prep_page(page, cfg)      # 用户正看的这页（可能是自己手开的标签页）也装上
+        label = _tab_label(page, fallback="当前标签页")
         try:
             where = (page.url or "").strip()
         except Exception:
             where = ""
         if where:
-            self._log(f"重新滚动：滚当前正在看的这个标签页（{where}）")
+            self._log(f"重新滚动：滚当前正在看的这个标签页 {label}（{where}）")
+        else:
+            self._log(f"重新滚动：滚当前正在看的这个标签页 {label}")
         try:
             _rescroll_page(page, cfg, ctl, self._log)
         except Exception as exc:                          # noqa: BLE001
@@ -2268,7 +2315,11 @@ class App:
         self._speed_after = None
         value = self._pending_speed
         if value and self.ctl is not None and self._running() and not self.ctl.stopped:
-            self.log(f"滚动速度改为 {value}px/s（已生效）")
+            target = self.ctl.scroll_target()
+            if target:
+                self.log(f"滚动速度改为 {value}px/s（{target} 已生效）")
+            else:
+                self.log(f"滚动速度改为 {value}px/s（已生效）")
 
     # ---------------------------- 编号递增 ---------------------------- #
     def _sync_next_hint(self) -> None:
@@ -2784,7 +2835,7 @@ class App:
         self.start_btn.configure(state="normal")   # 滚着也能点“开始”：先停再开下一篇
         self.stop_btn.configure(state="normal")
         self._sync_scroll_btn(force=True)
-        self.log("滚动：从当前位置往下滚你看的那个标签页（不回顶部；不重新抓取、不重新合并）")
+        self.log("滚动：已排上，从当前位置往下滚当前标签页（不回顶部；不重新抓取、不重新合并）")
         self.session.submit(cfg, self.ctl, rescroll=True)
 
     def _rescroll_beside(self) -> None:
@@ -2798,9 +2849,11 @@ class App:
             self.log("参数不合法（页数 / 距离 / 速度 / 等待），改好再点“滚动”")
             return
         if self.ctl is None or not self.ctl.request_side_scroll(cfg):
-            self.log("这一页已经在滚了（或者刚点过还没起步）；等它滚到底、或点“停止”再点一次")
+            target = self.ctl.scroll_target() if self.ctl is not None else ""
+            self.log(f"{target or '这一页'}已经在滚了（或者刚点过还没起步）；"
+                     "等它滚到底、或点“停止”再点一次")
             return
-        self.log(f"不用等下载：{int(cfg.speed)}px/s 先滚你看的那页，下一个空档就起步"
+        self.log(f"不用等下载：{int(cfg.speed)}px/s 先滚你现在看的那个标签页，下一个空档就起步"
                  "——下载照常，暂停 / 调速立刻生效")
         self._sync_scroll_btn()
 
@@ -2821,14 +2874,15 @@ class App:
         根本不看暂停标志，只剩滚动循环自己读，所以按下去不会让下载停一拍。
         """
         if self._running() and self._scrolling():
+            target = self.ctl.scroll_target() or "目标标签页（还没认出来）"
             if self.ctl.running:                  # 正在滚 → 暂停
                 self.ctl.pause()
                 self.status.set("已暂停滚动")
-                self.log("已暂停滚动：这页定住不动，下载 / 补图照常继续（点“滚动”接着滚）")
+                self.log(f"已暂停滚动：{target} 定住不动，下载 / 补图照常继续（点“滚动”接着滚）")
             else:                                 # 暂停中 → 滚动（从原处接着走）
                 self.ctl.resume()
                 self.status.set("运行中…")
-                self.log("滚动：从原处接着走（下载本来就没停过）")
+                self.log(f"滚动：{target} 从原处接着走（下载本来就没停过）")
             self._sync_scroll_btn(force=True)
             return
         # 没在滚：把你看的那一页滚起来（任务跑着时走旁路，不占任务队列）
