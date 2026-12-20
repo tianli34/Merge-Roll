@@ -786,6 +786,9 @@ print("done payload carries tabs OK")
 assert ui.vars["auto_merge_next"].get() is True, "默认就该开着（配置里没这个键时按 True）"
 
 
+started_cfgs = []
+
+
 def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.html",
              enabled=True, page_mode="merge"):
     """起一个“合并任务”，再造一条收尾消息，返回这次之后又开了哪几篇。"""
@@ -799,11 +802,13 @@ def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.h
     cfg = ui._read_config()
     assert cfg is not None
     started.clear()
+    started_cfgs.clear()
     ui._busy = False
     app.App._worker = _fake_worker
     try:
         ui._launch(cfg)
         started.clear()                      # 只关心“收尾之后又开了哪几篇”
+        started_cfgs.clear()
         ui.q.put(("done", (done_msg, True, tabs)))
         ui._drain()
     finally:
@@ -812,14 +817,17 @@ def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.h
 
 
 started = []
-_fake_worker = lambda _self, cfg, ctl: started.append(cfg.url)
+_fake_worker = lambda _self, cfg, ctl: (started.append(cfg.url), started_cfgs.append(cfg))
 _orig_worker = app.App._worker
 
-# 1) 正常收尾 + 标签页 1 个 → 自动开 3740
+# 1) 正常收尾 + 标签页 1 个 → 自动开 3740（后台静默打开，不抢当前标签页）
 _next = _run_one("完成 · 页面留在窗口里", 1)
 assert [u.rsplit("/", 1)[-1] for u in _next] == ["3740.html"], f"该自动开下一篇：{_next}"
 assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
-assert "自动打开下一篇 3740.html" in ui.log_text.get("1.0", "end")
+assert "自动在后台标签页静默打开下一篇 3740.html" in ui.log_text.get("1.0", "end")
+assert getattr(started_cfgs[0], "silent_open", False) is True, "自动续篇要在后台静默打开"
+assert "silent_open" not in json.load(open(app.CONFIG_PATH, encoding="utf-8")), \
+    "silent_open 是运行期标记，不该写进 config.json"
 print("auto next after merge OK:", _next)
 
 # 2) 标签页已经 3 个 → 不硬续，先挂起，说清在等什么
@@ -872,6 +880,7 @@ try:
 finally:
     app.App._worker = _orig_worker
 assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], f"该续上了：{started}"
+assert getattr(started_cfgs[-1], "silent_open", False) is True, "挂起后续篇也要静默后台打开"
 assert ui._auto_deferred is None, "续上之后挂起要清掉，别再续第二次"
 _flush_log()
 assert "标签页腾出来了（现在 2 个）" in ui.log_text.get("1.0", "end")
@@ -890,6 +899,7 @@ try:
 finally:
     app.App._worker = _orig_worker
 assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
+assert getattr(started_cfgs[-1], "silent_open", False) is False, "手动开始照旧开到前台"
 assert ui._auto_deferred is None, "手动开了，挂起的那次要作废"
 print("manual start during deferral opens the deferred one OK")
 

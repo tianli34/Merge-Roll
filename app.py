@@ -129,6 +129,13 @@ class Config:
     right_click_start: bool = True   # 全局鼠标右键 = 点“开始”
     space_pause: bool = True         # 全局空格 = 暂停 / 继续滚动
     arrow_speed: bool = True         # 全局 ← / → = 减速 / 加速一档（在浏览器里按也算，见 RightClickWatcher）
+    # 运行期标记（不存 config.json）：True = 自动续篇在后台标签页静默打开这篇，
+    # 不把当前标签页切走（见 BrowserSession._new_task_page / _open_background_page）。
+    silent_open: bool = False
+
+
+# 这些字段只活在运行期，save_config 不写、load_config 不认（关程序再开不会带出来）
+RUNTIME_ONLY_FIELDS = {"silent_open"}
 
 
 def load_config() -> Config:
@@ -140,7 +147,7 @@ def load_config() -> Config:
             data = json.load(fh)
     except Exception:
         return cfg
-    valid = {f.name for f in fields(Config)}
+    valid = {f.name for f in fields(Config)} - RUNTIME_ONLY_FIELDS
     for key, value in data.items():
         if key in valid and value is not None:
             setattr(cfg, key, value)
@@ -149,8 +156,11 @@ def load_config() -> Config:
 
 def save_config(cfg: Config) -> None:
     try:
+        data = asdict(cfg)
+        for key in RUNTIME_ONLY_FIELDS:
+            data.pop(key, None)
         with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
-            json.dump(asdict(cfg), fh, ensure_ascii=False, indent=2)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -644,6 +654,76 @@ def _pick_page(ctx):
         if url.startswith(("http://", "https://")):
             return page
     return ctx.pages[0] if ctx.pages else ctx.new_page()
+
+
+_BG_OPEN_ID = "__wb_bg_open_link"
+
+
+def _open_background_page(ctx, opener, log=None):
+    """在 opener 所在窗口里后台新开一个标签页（不切换、不抢当前标签页），返回 Page 或 None。
+
+    实测三条路（`_diag/probe_bg_tab.py`）：
+    - `ctx.new_page()`：发的 `Target.createTarget` 不带 `background`，新页必然被切到前台；
+    - 浏览器级 CDP `Target.createTarget(background=True)`：确实不抢前台，但 Playwright
+      不挂接这个目标，`ctx.pages` 里永远看不到它，拿不到 Page 对象；
+    - 在 opener 页里临时放一个透明 `<a href="about:blank">`，用 CDP 派发一次**中键点击**：
+      Chromium 对链接中键的默认动作就是“在新标签页中后台打开”，新页带 opener，
+      Playwright 能自动发现（约 0.2 秒后出现在 `ctx.pages`），窗口的活动标签页不变。
+
+    失败（当前页不让注入 / 点击被拦 / 等不到新页）返回 None，调用方退回 `ctx.new_page()`。
+    """
+    if opener is None:
+        return None
+    before = list(ctx.pages)
+    clicked = False
+    try:
+        opener.evaluate(
+            """(id) => {
+                 const a = document.createElement('a');
+                 a.id = id;
+                 a.href = 'about:blank';
+                 a.textContent = '';
+                 a.style.cssText = 'position:fixed !important;left:0 !important;top:0 !important;'
+                   + 'width:8px !important;height:8px !important;opacity:0.01 !important;'
+                   + 'z-index:2147483647 !important;pointer-events:auto !important;';
+                 (document.documentElement || document.body).appendChild(a);
+                 return true;
+               }""",
+            _BG_OPEN_ID,
+        )
+        opener.locator("#" + _BG_OPEN_ID).click(button="middle", force=True, timeout=2500)
+        clicked = True
+    except Exception as exc:                       # noqa: BLE001
+        if log:
+            detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+            log(f"后台静默开标签页没点成：{detail[:80]}")
+    finally:
+        try:
+            opener.evaluate(
+                "(id) => { const a = document.getElementById(id); if (a) a.remove(); }",
+                _BG_OPEN_ID,
+            )
+        except Exception:                          # noqa: BLE001
+            pass
+    if not clicked:
+        return None
+
+    deadline = time.time() + 2.5
+    while time.time() < deadline:
+        try:
+            added = [pg for pg in ctx.pages if pg not in before]
+        except Exception:                          # noqa: BLE001
+            return None
+        if added:
+            try:
+                opener.bring_to_front()   # 中键本该就在后台；万一被浏览器开到前台，补一下
+            except Exception:                     # noqa: BLE001
+                pass
+            return added[-1]
+        time.sleep(0.05)
+    if log:
+        log("后台静默开标签页：点了中键但等不到新标签页出现")
+    return None
 
 
 VISIBILITY_JS = "() => [document.visibilityState, document.hasFocus()]"
@@ -1410,8 +1490,8 @@ def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
 
 
 def _run_job_body(ctx, page, cfg: Config, log, ctl: Controller, headless: bool):
-    if not headless and cfg.page_mode == "merge":
-        _maximize(ctx, page, log)     # 合并页要整屏看，可视高度 = 屏幕可用高度
+    if not headless and cfg.page_mode == "merge" and not getattr(cfg, "silent_open", False):
+        _maximize(ctx, page, log)     # 合并页要整屏看，可视高度 = 屏幕可用高度（静默时不折腾用户窗口）
     total = max(1, int(cfg.pages))
     state: dict = {}
 
@@ -1428,8 +1508,12 @@ def _run_job_body(ctx, page, cfg: Config, log, ctl: Controller, headless: bool):
         # （空格守卫尤其要紧：合并完的第一次“按空格开始滚”就靠它别翻那一屏）
         _prep_page(page, cfg)
         if not ctl.stopped:
-            log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；"
-                "要下一篇就点“开始”（新标签页打开，这页留着）")
+            if getattr(cfg, "silent_open", False):
+                log("合并任务结束：这篇在后台标签页里（没切换过去），停在页面顶部；"
+                    "切到那个新标签页就能看")
+            else:
+                log("合并任务结束：停在页面顶部，不再自动滚动，窗口不关；"
+                    "要下一篇就点“开始”（新标签页打开，这页留着）")
         return page
 
     if cfg.page_mode == "url":
@@ -1948,11 +2032,61 @@ class BrowserSession:
                 # 旧连接断开，下面按“重新打开一个窗口”接着跑
         return self._launch_new(cfg, key, headless)
 
+    def _new_task_page(self, cfg: Config, old):
+        """给这次任务开标签页。silent_open 时在后台静默打开（不抢当前标签页）。
+
+        普通情况沿用老行为：`ctx.new_page()` + `bring_to_front()`。
+        静默情况用 `_open_background_page`（中键后台开）；实在开不成才退回普通
+        `new_page()`，并立刻把原来的页切回前台，把被抢走的前台还回去。
+        """
+        silent = bool(getattr(cfg, "silent_open", False))
+        if not silent:
+            page = self._ctx.new_page()
+            try:
+                page.bring_to_front()      # 新页切到前台，不然可能被旧标签挡住
+            except Exception:
+                pass
+            return page
+        opener = self._silent_opener(old)
+        page = None
+        if opener is not None:
+            page = _open_background_page(self._ctx, opener, self._log)
+        if page is not None:
+            return page
+        self._log("退回普通新标签页打开（会闪一下前台）")
+        page = self._ctx.new_page()
+        if opener is not None:
+            try:
+                opener.bring_to_front()
+            except Exception:
+                pass
+        return page
+
+    def _silent_opener(self, old):
+        """给“中键后台开标签页”挑一个落脚的页面：优先人正在看的那页，其次上一篇。"""
+        page = None
+        try:
+            page = _front_page(self._ctx, deep=False)
+        except Exception:                          # noqa: BLE001
+            page = None
+        if page is not None and _page_alive(page):
+            return page
+        if old is not None and _page_alive(old):
+            return old
+        try:
+            for pg in self._ctx.pages:
+                if _page_alive(pg):
+                    return pg
+        except Exception:                          # noqa: BLE001
+            pass
+        return None
+
     def _open_in_existing(self, cfg: Config):
         """在复用的窗口里新开一个标签页跑这篇；窗口已经没了就返回 None（并断开旧连接）。"""
         old = self._page
+        silent = bool(getattr(cfg, "silent_open", False))
         try:
-            page = self._ctx.new_page()
+            page = self._new_task_page(cfg, old)
         except Exception as exc:                      # noqa: BLE001
             # 窗口在空闲时被关掉后，Playwright 的 is_connected()/pages 还报旧值（缓存），
             # new_page() 这一下才是真发现：别把这一下当“运行出错”扔掉，断开重开一个。
@@ -1963,12 +2097,11 @@ class BrowserSession:
             self._close_browser()
             return None
         self._page = page
-        self._log("复用已打开的浏览器窗口（新标签页打开这篇，上一篇留在后面）")
+        if silent:
+            self._log("复用已打开的浏览器窗口（后台标签页静默打开这篇，不抢当前标签页）")
+        else:
+            self._log("复用已打开的浏览器窗口（新标签页打开这篇，上一篇留在后面）")
         self._keep_old(old)
-        try:
-            page.bring_to_front()      # 新页切到前台，不然可能被旧标签挡住
-        except Exception:
-            pass
         if not cfg.keep_login:
             # 不勾“记住登录状态”时，窗口是复用的，只能把上一个任务的 Cookie 清掉，
             # 效果接近“换个干净的会话”，否则登录态会跨任务带过来。
@@ -1993,12 +2126,10 @@ class BrowserSession:
         if reused:
             # 接的是上次没关掉的窗口：它现在的标签页可能是用户正在看的合并页，
             # 不能占用，新开一个标签页干活。
-            self._log("在新标签页里打开这篇（原来的标签页留着不动）")
-            page = self._ctx.new_page()
-            try:
-                page.bring_to_front()
-            except Exception:
-                pass
+            silent = bool(getattr(cfg, "silent_open", False))
+            self._log("在新标签页里" + ("后台静默打开" if silent else "打开")
+                      + "这篇（原来的标签页留着不动）")
+            page = self._new_task_page(cfg, None)
         else:
             page = _pick_page(self._ctx)
         self._page = page
@@ -2995,7 +3126,8 @@ class App:
         if nxt is None:
             self.log("自动下一篇：网址里没有可递增的编号，这次不续（点“开始”还是这一篇）")
             return False
-        nxt_cfg = replace(last, url=nxt)
+        # 自动续篇开的新标签页一律走后台静默打开（不把正在看的页切走）
+        nxt_cfg = replace(last, url=nxt, silent_open=True)
         if tabs is None or tabs >= self.MAX_TABS:
             # 不放弃，挂起来等：人可能就在旁边关标签页，关到少于 3 个就自己接着开
             self._auto_deferred = nxt_cfg
@@ -3013,7 +3145,8 @@ class App:
             return False
         self.vars["url"].set(nxt)             # 界面上的网址跟着走（下次手动“开始”也从这篇续）
         self.log(f"下载完成，窗口里 {tabs} 个标签页（< {self.MAX_TABS}）："
-                 f"自动打开下一篇 {nxt.rsplit('/', 1)[-1]}（和点“开始”一样）")
+                 f"自动在后台标签页静默打开下一篇 {nxt.rsplit('/', 1)[-1]}"
+                 "（不抢当前标签页）")
         self._busy = False
         self._job_scrolls = False
         self._launch(nxt_cfg)
@@ -3062,8 +3195,8 @@ class App:
         self._auto_deferred = None
         self._deferred_n = None
         self.vars["url"].set(run_cfg.url)
-        self.log(f"标签页腾出来了（现在 {n} 个）：自动打开下一篇 "
-                 f"{run_cfg.url.rsplit('/', 1)[-1]}（和点“开始”一样）")
+        self.log(f"标签页腾出来了（现在 {n} 个）：自动在后台标签页静默打开下一篇 "
+                 f"{run_cfg.url.rsplit('/', 1)[-1]}（不抢当前标签页）")
         self._launch(run_cfg)
 
     def on_close(self) -> None:

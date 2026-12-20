@@ -101,12 +101,20 @@ def _activate(page, log=None):
         pass
 
 
-def _wait_ready(page, ctl: Controller) -> None:
+def _silent(cfg) -> bool:
+    """这一趟是不是“后台静默打开”（自动续篇用）：不切标签页、不动窗口尺寸/鼠标。"""
+    return bool(getattr(cfg, "silent_open", False))
+
+
+def _wait_ready(page, ctl: Controller, activate: bool = True) -> None:
     try:
         page.wait_for_load_state("domcontentloaded", timeout=15000)
     except Exception:
         pass
     if ctl.stopped:
+        return
+    if not activate:
+        # 后台标签页：不能 bring_to_front，否则刚静默打开又被这一下抢回前台
         return
     _activate(page)
 
@@ -621,7 +629,7 @@ def _goto(page, url: str, cfg: Config, ctl: Controller, log, state: dict,
     if resp is not None and resp.status >= 400:
         log(f"HTTP {resp.status}，没有更多页了，停止")
         return False
-    _wait_ready(page, ctl)
+    _wait_ready(page, ctl, activate=not _silent(cfg))
     if wait_imgs:
         _wait_images(page, ctl, max(6.0, float(cfg.settle) * 3))
 
@@ -944,13 +952,13 @@ def _click_next(ctx, page, cfg: Config, ctl: Controller, log):
                 page.close()
             except Exception:
                 pass
-            _wait_ready(new_page, ctl)
+            _wait_ready(new_page, ctl, activate=not _silent(cfg))
             _wait_images(new_page, ctl, max(6.0, float(cfg.settle) * 3))
             return new_page
         if page.url != url_before:
             break
         time.sleep(0.05)
 
-    _wait_ready(page, ctl)
+    _wait_ready(page, ctl, activate=not _silent(cfg))
     _wait_images(page, ctl, max(6.0, float(cfg.settle) * 3))
     return page
