@@ -106,8 +106,12 @@ JSON_IMG_RE = re.compile(
 
 
 def _b64_to_path(token: str) -> str:
-    """站点把图片路径 base64 藏起来时，还原成路径；不像图片地址就返回空串。"""
-    token = (token or "").strip()
+    """站点把图片路径 base64 藏起来时，还原成路径；不像图片地址就返回空串。
+
+    先把片段里的空白全部去掉：有的站点会在隐藏域里按行折行（base64 中间夹换行/空格），
+    旧代码只 strip() 两端，整串就被判成非法 base64，整组地址全丢，退回逐页抓 21 页。
+    """
+    token = "".join((token or "").split())
     if len(token) < 8 or not B64_TOKEN_RE.match(token):
         return ""
     try:
@@ -131,7 +135,9 @@ def _parse_img_list(raw: str) -> list[str]:
         chunks = [c for c in raw.split("|") if c.strip()]
         paths = [_b64_to_path(c) for c in chunks]
         good = [p for p in paths if p]
-        if len(good) >= 2 and len(good) == len(paths):
+        # 以前要求「每一段都能解码」，只要有一段被截断/夹了脏数据，整组地址全被丢掉，
+        # 结果退回逐页抓（3871 那次就是这样翻了 21 页）。能解出 >=2 条像图片路径的就认。
+        if len(good) >= 2:
             return good
 
     urls = [u.strip() for u in JSON_IMG_RE.findall(raw) if len(u.strip()) > 4]
@@ -168,12 +174,17 @@ def _normalize_urls(urls, base: str) -> list[str]:
     return out
 
 
-def _collect_whole_image_urls(page):
+def _collect_whole_image_urls(page, notes: list | None = None):
     """在第 1 页里找“整组图片地址”。返回 (urls, 来源说明)；没有就返回 ([], "")。
 
     只认明显比本页展示得更多的列表（图集站是「整组地址 + 前端切片」），
     这样万一某个站点只是在隐藏域里放了本页那几张图，会照旧走逐页合并。
+    notes 不为 None 时把「为什么没找到」写进去，好让日志说清楚，不再静默退回逐页。
     """
+    def _note(text: str) -> None:
+        if notes is not None:
+            notes.append(text)
+
     try:
         found = page.evaluate(
             """() => {
@@ -201,9 +212,12 @@ def _collect_whole_image_urls(page):
                  return {found: out, visible, longest: longest.slice(0, 300000)};
                }"""
         )
-    except Exception:
+    except Exception as exc:
+        detail = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+        _note(f"读取页面数据失败：{detail[:60]}")
         return [], ""
     if not isinstance(found, dict):
+        _note("页面返回的数据格式不对")
         return [], ""
 
     base = page.url or ""
@@ -227,7 +241,12 @@ def _collect_whole_image_urls(page):
         best, best_src = script_urls, "页面脚本里的图片数组"
 
     if len(best) < 4 or len(best) <= visible:
+        if best:
+            _note(f"只解析出 {len(best)} 张，不比本页 {visible} 张多")
+        else:
+            _note(f"隐藏域/脚本里没有可用的图片列表（本页 {visible} 张）")
         return [], ""
+    _note(f"解析出 {len(best)} 张（本页 {visible} 张）")
     return best, best_src
 
 
@@ -909,11 +928,26 @@ def run_merge(page, ctx, cfg: Config, ctl: Controller, log) -> None:
         # 第 1 页若已带整组图片地址，一次 GET 就够：不用等占位图，也不用翻页
         if n == 1 and cfg.whole_first:
             ctl.sleep(max(0.0, min(3.0, float(cfg.settle))))   # 给站点脚本一点时间铺数据
-            urls, source = _collect_whole_image_urls(page)
+            notes: list[str] = []
+            urls, source = _collect_whole_image_urls(page, notes)
+            # 偶发取不到（页面刚好在自刷新 / CDP 上下文被销毁 / 隐藏域还没铺好）时再试两次，
+            # 别一试失败就退回逐页抓 21 页（3871 那次就是这么翻了好几分钟）
+            for _ in range(2):
+                if urls or ctl.stopped:
+                    break
+                if not ctl.sleep(0.8):
+                    break
+                notes = []
+                urls, source = _collect_whole_image_urls(page, notes)
             if urls and _render_image_list(page, urls, source, ctl, log, label):
                 return
             if urls:
                 log("整组图片页没渲染成功，回退到逐页合并")
+            elif not ctl.stopped:
+                detail = "；".join(t for t in notes if t)
+                log("第 1 页没找到整组图片地址"
+                    + (f"（{detail}）" if detail else "")
+                    + "，改为逐页合并")
 
         # 关键：先等占位图换成真实图片地址，否则抓到的全是 1×1 的 grey.gif
         _wait_real_images(page, ctl, wait_budget, log, n)

@@ -47,6 +47,17 @@ def test_line_list():
     print("ok  逐行列表")
 
 
+def test_b64_pipe_list_tolerates_damage():
+    """隐藏域里的 base64 可能被折行，也可能有一段坏的——不能因此把整组地址全丢掉。"""
+    raw = "|".join(b64(p) for p in PATHS)
+    wrapped = "\n".join(raw[i:i + 40] for i in range(0, len(raw), 40))
+    assert merge._parse_img_list(wrapped) == PATHS, "折行/夹空白也要能解码"
+    chunks = [b64(p) for p in PATHS]
+    chunks.insert(2, "!!!not-base64!!!")
+    assert merge._parse_img_list("|".join(chunks)) == PATHS, "单段坏数据不该拖垮整组"
+    print("ok  base64 竖线列表容忍折行与个别坏段")
+
+
 def test_not_a_list():
     assert merge._parse_img_list("short") == []
     assert merge._parse_img_list("<html>这是一篇普通文章</html>") == []
@@ -248,7 +259,8 @@ def test_wait_whole_respects_stop():
 
 if __name__ == "__main__":
     for fn in [
-        test_b64_pipe_list, test_json_array, test_line_list, test_not_a_list,
+        test_b64_pipe_list, test_b64_pipe_list_tolerates_damage, test_json_array,
+        test_line_list, test_not_a_list,
         test_normalize, test_document_order, test_document_has_queue,
         test_wait_budget, test_wait_images_budget, test_whole_stats_parse,
         test_wait_whole_stops_when_done, test_wait_whole_stops_when_all_dead,
