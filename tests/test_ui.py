@@ -787,13 +787,50 @@ assert ui.vars["auto_merge_next"].get() is True, "默认就该开着（配置里
 
 
 started_cfgs = []
+started = []
+_orig_worker = app.App._worker
+_fake_worker = lambda _self, cfg, ctl: (started.append(cfg.url), started_cfgs.append(cfg))
+app.App._worker = _fake_worker         # 整个自动续篇段落都不真启浏览器线程
+
+# 标签页探测放到后台线程：测试里改成同步执行，并用 probe_page_count 打桩控制返回值
+ui._start_probe_thread = lambda fn: fn()
+_orig_probe = app.probe_page_count
+ui.AUTO_NEXT_PROBE_S = 3600      # 测试自己控制探测时机：把 _auto_probe_at 回拨一个周期
+
+
+def _set_probe(value):
+    app.probe_page_count = lambda: value
+
+
+def _probe_now():
+    """让下一次 _drain 真的发起探测（绕过轮询节流）。"""
+    ui._auto_probe_at = time.monotonic() - ui.AUTO_NEXT_PROBE_S - 1
+
+
+def _poll(value, times=1):
+    """按指定标签页数推进 times 次探测（同步执行）。"""
+    _set_probe(value)
+    for _ in range(times):
+        _probe_now()
+        ui._drain()
+
+
+def _flush_log():
+    """`_resume_when_tabs_free` / `stop()` 里的 log 是入队的，再抽一拍才进文本框。"""
+    ui._drain()
+
+
+def _log_text():
+    _flush_log()
+    return ui.log_text.get("1.0", "end")
 
 
 def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.html",
-             enabled=True, page_mode="merge"):
-    """起一个“合并任务”，再造一条收尾消息，返回这次之后又开了哪几篇。"""
+             enabled=True, page_mode="merge", probe=3):
+    """起一个“合并任务”，再造一条收尾消息；收尾这一拍最多做一次探测。"""
     ui._pending_start = None
     ui._pending_ctl = None
+    ui._auto_reset_wait()
     ui.vars["auto_merge_next"].set(enabled)
     ui.vars["page_mode"].set(app.PAGE_MODES[[m for m in ("click", "url", "merge", "scroll")].index(page_mode)])
     ui._sync_page_mode()
@@ -804,180 +841,221 @@ def _run_one(done_msg, tabs, *, url="https://www.nnao.cc/Articles/Content/3739.h
     started.clear()
     started_cfgs.clear()
     ui._busy = False
-    app.App._worker = _fake_worker
-    try:
-        ui._launch(cfg)
-        started.clear()                      # 只关心“收尾之后又开了哪几篇”
-        started_cfgs.clear()
-        ui.q.put(("done", (done_msg, True, tabs)))
-        ui._drain()
-    finally:
-        app.App._worker = _orig_worker
+    _set_probe(probe)
+    ui._launch(cfg)
+    started.clear()                          # 只关心“收尾之后又开了哪几篇”
+    started_cfgs.clear()
+    if ui.ctl is not None:
+        ui.ctl.mark_done()                   # 浏览器线程收尾时本来就会置位
+    ui.q.put(("done", (done_msg, True, tabs)))
+    ui._drain()
     return started
 
 
-started = []
-_fake_worker = lambda _self, cfg, ctl: (started.append(cfg.url), started_cfgs.append(cfg))
-_orig_worker = app.App._worker
-
-# 1) 正常收尾 + 标签页 1 个 → 自动开 3740（后台静默打开，不抢当前标签页）
-_next = _run_one("完成 · 页面留在窗口里", 1)
-assert [u.rsplit("/", 1)[-1] for u in _next] == ["3740.html"], f"该自动开下一篇：{_next}"
+# 1) 正常收尾 + 标签页 1 个：先挂监督，连续确认两次才静默开 3740
+_next = _run_one("完成 · 页面留在窗口里", 1, probe=1)
+assert not _next, f"收尾这一拍只挂监督，不该立刻开：{_next}"
+assert ui._auto_deferred is not None and ui._auto_deferred.url.endswith("/3740.html")
+assert ui._auto_ok == 1, f"第一拍只算一次确认，还不能开：{ui._auto_ok}"
+assert "开始监督续篇条件" in _log_text(), _log_text()
+_poll(1)
+assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], f"该自动开下一篇：{started}"
 assert ui.vars["url"].get().endswith("/3740.html"), ui.vars["url"].get()
-assert "自动在后台标签页静默打开下一篇 3740.html" in ui.log_text.get("1.0", "end")
+assert "续篇条件满足（标签页 1 个、下载空闲）" in _log_text(), _log_text()
+assert "自动在后台标签页静默打开下一篇 3740.html" in _log_text()
 assert getattr(started_cfgs[0], "silent_open", False) is True, "自动续篇要在后台静默打开"
 assert "silent_open" not in json.load(open(app.CONFIG_PATH, encoding="utf-8")), \
     "silent_open 是运行期标记，不该写进 config.json"
-print("auto next after merge OK:", _next)
+print("auto next after merge OK:", started)
 
-# 2) 标签页已经 3 个 → 不硬续，先挂起，说清在等什么
-ui.AUTO_NEXT_PROBE_S = 3600      # 测试自己控制探测时机：把 _tab_probe_at 回拨一个周期
-
-def _probe_now():
-    """让下一次 _drain 真的去数标签页（绕过 2 秒节流）。"""
-    ui._tab_probe_at = time.monotonic() - ui.AUTO_NEXT_PROBE_S - 1
-
-
-def _flush_log():
-    """`_resume_when_tabs_free` / `stop()` 里的 log 是入队的，再抽一拍才进文本框。"""
-    ui._drain()
-
-_next = _run_one("完成 · 页面留在窗口里", 3)
+# 2) 标签页已经 3 个 → 挂监督继续轮询，说清在等什么
+_next = _run_one("完成 · 页面留在窗口里", 3, probe=3)
 assert not _next, f"标签页够了别硬开：{_next}"
-assert "先挂起" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
 assert ui._auto_deferred is not None, "得挂着，等标签页腾出来"
 assert ui._auto_deferred.url.endswith("/3740.html"), ui._auto_deferred
+assert "开始监督续篇条件" in _log_text(), _log_text()
 # 挂起时网址栏 / 配置都**留在刚下完那篇**：现在点一次“开始”一律 +1，框里要是提前写了
 # 3740，手动开始就飞到 3741、把挂着的这篇跳过去了
 assert ui.vars["url"].get().endswith("/3739.html"), ui.vars["url"].get()
-assert "等标签页少于 3 个就继续" in ui.status.get(), ui.status.get()
+assert "等待续篇" in ui.status.get(), ui.status.get()
 assert json.load(open(app.CONFIG_PATH, encoding="utf-8"))["url"].endswith("/3739.html"), \
     "挂起时配置别提前跳到下一篇"
 print("auto next defers at 3 tabs OK")
 
 # 2b) 还是 >= 3 个 → 继续等；数字没变不刷屏，变了才写一行
-app.existing_page_count = lambda: 3
 _probe_now()
-started.clear()
 ui._drain()
 assert not started, f"还是 3 个，不该开：{started}"
 assert ui._auto_deferred is not None, "还得继续挂着"
-assert "还在等：窗口里 3 个标签页" not in ui.log_text.get("1.0", "end"), "数字没变不该刷屏"
-app.existing_page_count = lambda: 4
-_probe_now()
-ui._drain()
-_flush_log()
-assert "还在等：窗口里 4 个标签页" in ui.log_text.get("1.0", "end")
+_poll(4)
+assert "还在等：窗口里 4 个标签页" in _log_text(), _log_text()
+_after4 = _log_text()
+_poll(4)
+assert "还在等：窗口里 4 个标签页" not in _log_text()[len(_after4):], "数字没变不该刷屏"
 print("auto next keeps waiting at >=3 tabs OK")
 
-# 2c) 关到 2 个 → 自己接着开下一篇（不用回来点“开始”）
-app.existing_page_count = lambda: 2
+# 2c) 关到 2 个 → 连续两次确认满足才续上下一篇（不用回来点“开始”）
+_set_probe(2)
 _probe_now()
 started.clear()
-app.App._worker = _fake_worker
-try:
-    ui._drain()
-finally:
-    app.App._worker = _orig_worker
+ui._drain()
+assert not started, f"第一次满足只算确认，不该立刻开：{started}"
+assert ui._auto_deferred is not None and ui._auto_ok == 1
+_probe_now()
+ui._drain()
 assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], f"该续上了：{started}"
 assert getattr(started_cfgs[-1], "silent_open", False) is True, "挂起后续篇也要静默后台打开"
 assert ui._auto_deferred is None, "续上之后挂起要清掉，别再续第二次"
-_flush_log()
-assert "标签页腾出来了（现在 2 个）" in ui.log_text.get("1.0", "end")
+assert "续篇条件满足（标签页 2 个、下载空闲）" in _log_text(), _log_text()
 print("auto next resumes when tabs free OK")
+
+# 2c1) 标签页够少但下载不空闲（任务在跑）→ 继续轮询，不开
+started.clear()
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
+assert ui._auto_deferred is not None
+ui._busy = True
+_poll(2, times=3)
+assert not started, f"下载没空闲不该续：{started}"
+assert ui._auto_deferred is not None and ui._auto_ok == 0
+ui._busy = False
+_poll(2, times=2)
+assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
+print("auto next waits for download idle OK")
 
 # 2c2) 挂起期间手动点“开始”：开的就是挂着的下一篇（网址栏还停在 3739，+1 = 3740），
 # 不会因为框里没动就开成别的，也不会把挂起的那篇丢掉
-app.existing_page_count = lambda: 2
-_run_one("完成 · 页面留在窗口里", 3)
+_run_one("完成 · 页面留在窗口里", 3, probe=2)
 assert ui._auto_deferred is not None
-ui._tab_probe_at = time.monotonic()      # 别让这一拍的 _drain 顺手把续篇探出来
+assert ui._auto_ok == 1
 started.clear()
-app.App._worker = _fake_worker
-try:
-    assert ui.start() is True
-finally:
-    app.App._worker = _orig_worker
+assert ui.start() is True
 assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
 assert getattr(started_cfgs[-1], "silent_open", False) is False, "手动开始照旧开到前台"
 assert ui._auto_deferred is None, "手动开了，挂起的那次要作废"
 print("manual start during deferral opens the deferred one OK")
 
-# 2d) 等的时候窗口没了（0 个标签页）→ 取消挂起，别自己重开窗口
-app.existing_page_count = lambda: 0
-_run_one("完成 · 页面留在窗口里", 3)
+# 2c3) 等的时候按空格 / 点滚动（rescroll）：只是先滚一下当前页，**不能**把等待续篇清掉
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
 assert ui._auto_deferred is not None
-_probe_now()
-started.clear()
+submitted.clear()
+app.BrowserSession.submit = _fake_submit
+try:
+    ui.rescroll()
+finally:
+    app.BrowserSession.submit = _orig_submit
+assert ui._auto_deferred is not None, "按空格/滚动不该取消等待续篇"
+assert ui._busy, "滚动任务算忙，监督应等它结束"
+_poll(2, times=2)
+assert not started, f"还在滚（忙）时不该续：{started}"
+ui.ctl.mark_done()
+ui.q.put(("done", ("已重新滚动", True, None)))
 ui._drain()
+assert not ui._busy and ui._auto_deferred is not None
+_poll(2, times=2)
+assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
+print("auto next survives rescroll while waiting OK")
+
+# 2c4) 单次探测失败不算窗口没了；连续 3 次失败才停
+started.clear()
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
+_poll(None)
+assert ui._auto_deferred is not None and ui._auto_fail == 1, ui._auto_fail
+_poll(None)
+assert ui._auto_deferred is not None and ui._auto_fail == 2, ui._auto_fail
+_poll(None)
+assert ui._auto_deferred is None, "连续 3 次失败才该放弃"
+assert not started
+assert "连续 3 次探测不到" in _log_text(), _log_text()
+print("auto next tolerates transient probe failures OK")
+
+# 瞬断后恢复：探测失败把确认计数清零，但还要两拍好结果才开
+started.clear()
+_run_one("完成 · 页面留在窗口里", 3, probe=1)
+assert ui._auto_ok == 1
+_poll(None)
+assert ui._auto_deferred is not None and ui._auto_ok == 0
+_poll(1)
+assert ui._auto_deferred is not None and ui._auto_ok == 1
+assert not started, "恢复后也要重新确认两拍"
+_poll(1)
+assert [u.rsplit("/", 1)[-1] for u in started] == ["3740.html"], started
+print("auto next recovers after transient failure OK")
+
+# 2d) 等的时候窗口里确实 0 个可用标签页 → 取消挂起，别自己重开窗口
+started.clear()
+_run_one("完成 · 页面留在窗口里", 3, probe=0)
 assert ui._auto_deferred is None, "窗口没了就别等着了"
 assert not started, f"窗口没了不该自动开：{started}"
-_flush_log()
-assert "窗口已经不在了" in ui.log_text.get("1.0", "end")
+assert "已经没有可用的标签页" in _log_text(), _log_text()
 print("auto next cancels when window gone OK")
 
 # 2e) 等待中取消勾选 → 立刻取消挂起
-_run_one("完成 · 页面留在窗口里", 3)
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
 assert ui._auto_deferred is not None
 ui.vars["auto_merge_next"].set(False)
 started.clear()
 ui._drain()
 assert ui._auto_deferred is None
 assert not started
-_flush_log()
-assert "取消勾选" in ui.log_text.get("1.0", "end")
+assert "取消勾选" in _log_text(), _log_text()
 print("auto next cancels when switch off OK")
 
 # 2f) 等待中也可以点“停止”结束等待（空闲时按钮本来是灰的）
-_run_one("完成 · 页面留在窗口里", 3)
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
 assert str(ui.stop_btn.cget("state")) == "normal", "挂着时可点停止取消"
 ui.stop()
 assert ui._auto_deferred is None
 assert "已取消等待" in ui.status.get(), ui.status.get()
-_flush_log()
-assert "已取消“等标签页腾出来就续”" in ui.log_text.get("1.0", "end")
+assert "已取消“等待续篇”" in _log_text(), _log_text()
 print("auto next cancel by stop OK")
 
-# 2g) 挂起期间手动点“开始”→ 挂起的等待作废，不会在这篇之后又插一篇
-_run_one("完成 · 页面留在窗口里", 3)
+# 2g) 挂起期间开了新任务 → 旧的等待作废，不会在这篇之后又插一篇
+_run_one("完成 · 页面留在窗口里", 3, probe=3)
 assert ui._auto_deferred is not None
-_run_one("完成 · 页面留在窗口里", 1)
+_cfg_now = ui._read_config()
+assert _cfg_now is not None
+ui._launch(_cfg_now)
 assert ui._auto_deferred is None, "开了新的就不该还挂着旧的"
+ui._auto_reset_wait()
+ui.ctl.mark_done()
+ui._busy = False
 print("auto next deferred dropped by launch OK")
 
-# 3) 开关关掉 → 不续
-_next = _run_one("完成 · 页面留在窗口里", 1, enabled=False)
-assert not _next, f"开关关掉后不该自动开：{_next}"
+# 3) 开关关掉 → 不挂监督
+_next = _run_one("完成 · 页面留在窗口里", 1, enabled=False, probe=1)
+assert not _next and ui._auto_deferred is None, f"开关关掉后不该自动开：{_next}"
 print("auto next switch off OK")
 
-# 4) 出错收尾 → 不续（别拿着坏页面一路开下去）
-_next = _run_one("出错（详见日志）", 1)
-assert not _next, f"出错收尾不该续：{_next}"
+# 4) 出错收尾 → 不挂监督（别拿着坏页面一路开下去）
+_next = _run_one("出错（详见日志）", 1, probe=1)
+assert not _next and ui._auto_deferred is None, f"出错收尾不该续：{_next}"
 print("auto next skips on error OK")
 
-# 5) 已经排着下一次开始 → 不叠加第二次开始（收尾消息本来也会被 _drain 吞掉）
+# 5) 已经排着下一次开始 → 不叠加监督
 _cfg_pending = ui._read_config()
 assert _cfg_pending is not None
 ui._pending_start = (_cfg_pending, _cfg_pending)
 ui._pending_ctl = None
 ui._run_cfg = _cfg_pending
 ui._auto_pending = True
+ui._auto_reset_wait()
 try:
     assert ui._maybe_auto_next("完成 · 页面留在窗口里", 1) is False, "有排队的开始就不能再续一篇"
+    assert ui._auto_deferred is None
 finally:
     ui._pending_start = None
     ui._pending_ctl = None
 print("auto next respects pending start OK")
 
-# 6) 网址里没有编号 → 不续，只写一行提示
-_next = _run_one("完成 · 页面留在窗口里", 1, url="https://a.com/x/list?p=2")
-assert not _next, f"没编号没法推下一篇：{_next}"
-assert "没有可递增的编号" in ui.log_text.get("1.0", "end"), ui.log_text.get("1.0", "end")
+# 6) 网址里没有编号 → 不挂监督，只写一行提示
+_next = _run_one("完成 · 页面留在窗口里", 1, url="https://a.com/x/list?p=2", probe=1)
+assert not _next and ui._auto_deferred is None, f"没编号没法推下一篇：{_next}"
+assert "没有可递增的编号" in _log_text(), _log_text()
 print("auto next needs a number OK")
 
 # 7) 只滚动 / 点“停止”不算下载 → 不续
-_next = _run_one("完成 · 页面留在窗口里", 1, page_mode="scroll")
-assert not _next, f"只滚动不是下载，不该续：{_next}"
+_next = _run_one("完成 · 页面留在窗口里", 1, page_mode="scroll", probe=1)
+assert not _next and ui._auto_deferred is None, f"只滚动不是下载，不该续：{_next}"
 ui.vars["page_mode"].set(app.PAGE_MODES[2])
 ui._sync_page_mode()
 ui._auto_pending = True                   # stop() 里要把它清掉
@@ -986,6 +1064,8 @@ ui._busy = True
 ui.stop()
 assert ui._auto_pending is False
 print("auto next only for merge OK")
+app.probe_page_count = _orig_probe
+app.App._worker = _orig_worker
 
 # 复选框只在合并模式可点（别的模式下它没意义）
 ui.vars["page_mode"].set(app.PAGE_MODES[3])
