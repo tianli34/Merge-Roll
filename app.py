@@ -1347,7 +1347,11 @@ class SideScroller:
             return
         self._last_pump = now
 
-        if self.state == "idle":
+        # idle 还没接过活；done 是上一轮滚完了（或没滚成）——**done 也要接活**：
+        # 同一个任务里滚完第一遍后，用户再按空格 / 点滚动会排第二个请求，之前这里
+        # 只认 idle，请求被永远留在了 Controller._side 里，导致收尾的
+        # `while side.pending()` 死等、任务永远不收尾（合并看起来下完了，其实卡住）。
+        if self.state in ("idle", "done"):
             req = self.ctl.take_side_scroll()
             if req is not None:
                 self._begin(req)
@@ -1435,7 +1439,22 @@ class SideScroller:
 
     # ---------------------------- 内部 ---------------------------- #
     def _begin(self, cfg: Config) -> None:
+        # 每一轮都从干净的状态开始（上一轮的 done / label / 探测节流都得清掉，
+        # 不然第二轮会带着旧页的标签和旧时间戳）
+        self.page = None
         self.label = ""
+        self.watch = None
+        self.speed = 0
+        self.paused = False
+        self.last_y = None
+        self.bottom_seen = None
+        self.at_from = None
+        self.still_from = None
+        self._last_probe = 0.0
+        self._menu_muted = False
+        self.state = "idle"
+        self.ctl.side_active = False
+        self.ctl.side_scroll_label = ""
         # 只认“当前标签页”：认不出就不滚，绝不退回任务那页或随便一页
         page = _front_page(self.ctx)
         if page is None:
@@ -1479,6 +1498,9 @@ class SideScroller:
 # --------------------------------------------------------------------------- #
 # 任务主流程
 # --------------------------------------------------------------------------- #
+SIDE_DRAIN_MAX_S = 600.0   # 任务收尾等旁路滚动的上限（秒）：兜底，防止收尾永远等下去
+
+
 def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
                      headless: bool = False):
     """在已经打开的页面上跑一遍完整流程，返回最终停留的页面。
@@ -1499,10 +1521,17 @@ def _run_job_on_page(ctx, page, cfg: Config, log, ctl: Controller,
         # 主任务干完了，但你看的那页还在滚：等它滚完再收尾，这样暂停 / 调速 / 停止
         # 对它照样有效（收尾太早，按钮就都灰了，那页会变成没人管的自动滚动）。
         if side.pending() and not ctl.stopped:
-            who = side.label or "（目标标签页）"
+            who = side.label if side.running() else "（目标标签页）"
             log(f"下载 / 翻页这边收尾了，先把“重新滚动”那页 {who} 滚到底"
                 "（暂停 / 调速 / 停止照旧可用）")
+            # 兜底：不管旁路这边出什么幺蛾子，最多等这么久就收尾——收尾卡住会让整个
+            # 任务永远停在“运行中”，自动续篇也就不会触发（2027-01-02 踩过）
+            deadline = time.time() + SIDE_DRAIN_MAX_S
             while side.pending() and not ctl.stopped:
+                if time.time() > deadline:
+                    log("旁路滚动等了太久还没结束：先收尾（下次按空格会重新开始）")
+                    side.close()
+                    break
                 if not ctl.sleep(0.1):
                     break
         return page

@@ -902,6 +902,60 @@ def case_side_scroll():
     print("case_side_scroll 实时暂停/调速 OK")
 
 
+def case_side_scroll_second_round():
+    """同一个任务里旁路滚完一遍后，再按一次空格 / 滚动还得能接上（2027-01-02 的卡死）。
+
+    之前 pump 只认 state == "idle"，第一轮滚完 state 停在 "done"，第二个请求就一直
+    留在 Controller._side 里没人取 → `side.pending()` 永远为 True → 合并任务收尾的
+    `while side.pending()` 死等，整个任务停在“运行中”，自动续篇永远不触发。
+    """
+    ctx = FakeContext(page_height=6000)
+    install_fake(ctx)
+    job_page = ctx.pages[0]
+    job_page.visible = "hidden"
+    front = ctx.new_page()
+    front.idx = 2
+    front.title_text = "图集 3744"
+    front.focused = True
+    front.visible = "visible"
+
+    logs = []
+    ctl = app.Controller()
+    cfg = app.Config(url="https://fake.local/1.html", speed=500, settle=0,
+                     page_mode="merge", keep_login=True)
+    side = app.SideScroller(ctx, cfg, ctl, logs.append, job_page=job_page)
+    side.min_gap = 0.01
+    side.at_bottom_secs = 0.2
+    ctl.pump = side.pump
+
+    def run_round():
+        for _ in range(600):
+            ctl.pump()
+            if side.state == "done" and not ctl.has_side_scroll():
+                return True
+            time.sleep(0.01)
+        return False
+
+    assert ctl.request_side_scroll(cfg) is True
+    assert run_round(), f"第一轮没滚完：{side.state}"
+    first = ctx.scrolled.get(2, 0)
+    assert first >= 6000 - 860, f"第一轮该滚到底：{first}"
+
+    # 第一轮已经 done 了，再排第二个请求：必须被接走，不能永远留在 _side 里
+    front._y = 0                       # 模拟人滚回上面再看一遍
+    assert ctl.request_side_scroll(cfg) is True
+    assert side.pending() is True, "排上的请求算 pending（收尾要等它）"
+    time.sleep(0.02)                        # 泵自己有 min_gap 节流，等一拍再泵
+    ctl.pump()
+    assert ctl.has_side_scroll() is False, "done 之后 pump 也要把新请求取走（卡死就卡在这）"
+    assert side.state in ("arming", "running"), f"第二轮要真的开滚：{side.state}"
+    assert run_round(), f"第二轮没滚完：{side.state}"
+    assert side.pending() is False, "两轮都滚完就该没有 pending，收尾不会死等"
+    assert ctx.scrolled.get(2, 0) > first, f"第二轮要真的往下滚：{ctx.scrolled}"
+    assert sum(1 for line in logs if "已滚到底" in line) >= 2, logs
+    print(f"case_side_scroll_second_round OK 滚动 {ctx.scrolled}")
+
+
 def case_side_scroll_guard():
     """旁路不去抢任务自己那页：两条指令对同一个 scrollY，页面会乱跳。"""
     ctx = FakeContext(page_height=3000)
@@ -1441,6 +1495,7 @@ if __name__ == "__main__":
     case_rescroll_without_job()
     case_rescroll_no_window()
     case_side_scroll()
+    case_side_scroll_second_round()
     case_side_scroll_guard()
     case_side_scroll_stop_on_switch()
     case_side_scroll_drain()
